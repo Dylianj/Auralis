@@ -1,0 +1,155 @@
+<resources>
+    <string name="app_name">Auralis</string>
+    <string name="nav_online">Online</string>
+    <string name="nav_offline">Biblioteca</string>
+
+    <!-- Online -->
+    <string name="online_title">Explorar</string>
+    <string name="search_placeholder">Buscar canciones, artistas o álbumes</string>
+    <string name="search_clear">Limpiar búsqueda</string>
+    <string name="recent_searches">Búsquedas recientes</string>
+    <string name="clear_history">Borrar</string>
+    <string name="trending_title">Tendencias ahora</string>
+    <string name="personal_feed_title">Recomendado para ti</string>
+    <string name="search_results_title">Resultados</string>
+    <string name="albums_section_title">Álbumes</string>
+    <string name="download_full_album">Descargar álbum completo</string>
+    <string name="download_selected_format">Descargar seleccionadas (%1$d)</string>
+    <string name="multi_select_mode">Selección múltiple</string>
+    <string name="select_all">Todas</string>
+    <string name="retry">Reintentar</string>
+    <string name="online_error_title">Sin conexión con el catálogo</string>
+    <string name="online_empty_title">No encontramos coincidencias</string>
+    <string name="online_empty_body">Prueba con otro término, artista o título de canción.</string>
+    <string name="source_online_badge">Online</string>
+
+    <!-- Download Queue -->
+    <string name="download_queue_title">Cola de descargas</string>
+    <string name="download_queue_empty">No hay descargas en la cola.</string>
+    <string name="download_queue_clear_done">Limpiar completadas</string>
+    <string name="queue_state_pending">En espera</string>
+    <string name="queue_state_downloading">Descargando %1$d%%</string>
+    <string name="queue_state_completed">Completada</string>
+    <string name="queue_state_failed">Fallida</string>
+    <string name="queue_state_cancelled">Cancelada</string>
+    <string name="cd_download_queue">Abrir cola de descargas</string>
+
+    <!-- Offline -->
+    <string name="offline_title">Tu biblioteca</string>
+    <string name="scan_library">Escanear</string>
+    <string name="filter_all">Todas</string>
+    <string name="filter_downloaded">Descargadas</string>
+    <string name="filter_local">Locales</string>
+    <string name="filter_artists">Artistas</string>
+    <string name="filter_albums">Álbumes</string>
+    <string name="filter_playlists">Playlists</string>
+    <string name="badge_app_download">Auralis</string>
+    <string name="badge_local_file">Local</string>
+    <string name="permission_banner_title">Acceso a tu música local</string>
+    <string name="permission_banner_body">Permite leer archivos de audio para detectar tus MP3 en la carpeta Music/.</string>
+    <string name="permission_grant_action">Permitir acceso</string>
+    <string name="empty_downloads_title">Aún no tienes descargas</string>
+    <string name="empty_downloads_body">Descarga canciones desde la pestaña Online y aparecerán aquí listas para escuchar sin conexión.</string>
+    <string name="empty_offline_title">Tu carpeta Music está vacía</string>
+    <string name="empty_offline_body">Agrega archivos MP3, FLAC o M4A en Music/ o descarga tu música favorita desde Auralis.</string>
+    <string name="empty_playlists_title">Crea tu primera playlist</string>
+    <string name="empty_playlists_body">Agrupa tus canciones descargadas y locales en colecciones a tu medida.</string>
+    <string name="create_playlist">Nueva playlist</string>
+    <string name="playlist_name_label">Nombre de la playlist</string>
+    <string name="playlist_create_confirm">Crear</string>
+    <string name="playlist_add_track">Agregar a playlist</string>
+    <string name="playlist_delete">Eliminar playlist</string>
+    <string name="cancel">Cancelar</string>
+    <string name="delete_download">Eliminar</string>
+    <string name="songs_count_format">%1$d canciones</string>
+
+    <!-- Quality Selector -->
+    <string name="quality_sheet_title">Elegir calidad de descarga</string>
+    <string name="quality_batch_title">Descargar %1$d canciones</string>
+    <string name="quality_sheet_subtitle">Se guardará en Music/Auralis/</string>
+    <string name="quality_standard">Estándar (128 kbps)</string>
+    <string name="quality_standard_desc">Menor tamaño de archivo, ideal para ahorrar espacio.</string>
+    <string name="quality_high">Alta (192 kbps)</string>
+    <string name="quality_high_desc">Balance ideal entre nitidez y almacenamiento.</string>
+    <string name="quality_best">Original / Máxima (320 kbps)</string>
+    <string name="quality_best_desc">Mayor fidelidad disponible del flujo de origen.</string>
+    <string name="quality_remember_default">Guardar como predeterminada</string>
+    <string name="download_start">Descargar</string>
+    <string name="download_started">Descarga iniciada</string>
+    <string name="download_completed">Descargada en Music/Auralis/</string>
+    <string name="download_failed">Error al descargar</string>
+    <string name="download_in_progress">Descargando… %1$d%%</string>
+
+    <!-- Notifications -->
+    <string name="download_channel_name">Descargas de música</string>
+    <string name="download_channel_desc">Muestra el progreso de tus descargas en Auralis.</string>
+    <string name="download_notif_title">Descargando %1$s</string>
+    <string name="download_notif_done">Descarga completada: %1$s</string>
+    <string name="download_notif_error">Error al descargar %1$s</string>
+
+    <!-- Player -->
+    <string name="player_now_playing">Reproduciendo ahora</string>
+    <string name="player_queue">Cola</string>
+    <string name="player_up_next">A continuación</string>
+    <string name="player_lyrics">Letras</string>
+    <string name="player_lyrics_hint">Toca la portada para ver letras</string>
+    <string name="player_cover_hint">Toca para volver a la portada</string>
+    <string name="player_lyrics_loading">Buscando letras…</string>
+    <string name="player_lyrics_empty">No hay letras disponibles para esta pista.</string>
+    <string name="player_sleep_timer">Temporizador</string>
+    <string name="player_sleep_off">Desactivado</string>
+    <string name="player_sleep_active">Apagado en %1$s</string>
+    <string name="player_sleep_minutes">%1$d min</string>
+    <string name="player_shuffle">Aleatorio</string>
+    <string name="player_repeat">Repetir</string>
+    <string name="player_previous">Anterior</string>
+    <string name="player_next">Siguiente</string>
+    <string name="player_play">Reproducir</string>
+    <string name="player_pause">Pausar</string>
+    <string name="player_close">Minimizar reproductor</string>
+    <string name="player_download">Descargar pista</string>
+    <string name="player_downloaded">Ya descargada</string>
+    <string name="player_empty_queue">No hay más canciones en la cola.</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Ajustes</string>
+    <string name="settings_ytm_section">Cuenta de YouTube Music</string>
+    <string name="settings_ytm_connect">Conectar cuenta de YouTube Music</string>
+    <string name="settings_ytm_disconnect">Desconectar cuenta</string>
+    <string name="settings_ytm_connected">Sesión activa · Feed personal habilitado</string>
+    <string name="settings_ytm_disconnected">Sin sesión · Tendencias públicas</string>
+    <string name="settings_default_quality">Calidad de descarga predeterminada</string>
+    <string name="settings_theme_label">Tema oscuro nocturno</string>
+    <string name="settings_theme_desc">Alterna entre modo oscuro (predeterminado) y claro.</string>
+    <string name="settings_storage_note">Las descargas se guardan en Music/Auralis/ mediante MediaStore y las cookies se cifran en Android Keystore.</string>
+    <string name="ytm_login_title">Iniciar sesión en YouTube Music</string>
+    <string name="ytm_login_save">Guardar sesión</string>
+    <string name="ytm_login_renderer_title">No se pudo mostrar el inicio de sesión</string>
+    <string name="ytm_login_renderer_crashed">El componente web se cerró inesperadamente. Puedes reintentar sin perder tus descargas.</string>
+    <string name="ytm_login_renderer_killed">El sistema liberó memoria y detuvo la vista web. Toca Reintentar para abrirla de nuevo.</string>
+
+    <!-- Updates -->
+    <string name="settings_updates_section">Actualizaciones</string>
+    <string name="settings_version_format">Versión actual: v%1$s</string>
+    <string name="settings_check_updates">Buscar actualizaciones</string>
+    <string name="settings_checking_updates">Buscando actualizaciones…</string>
+    <string name="settings_up_to_date">Ya tienes la última versión</string>
+    <string name="update_dialog_title">Actualización disponible</string>
+    <string name="update_dialog_subtitle">v%1$s → v%2$s</string>
+    <string name="update_now">Actualizar ahora</string>
+    <string name="update_remind_later">Recuérdame más tarde</string>
+    <string name="update_skip">No actualizar</string>
+    <string name="update_downloading">Descargando actualización… %1$d%%</string>
+    <string name="update_open_browser">Abrir en navegador</string>
+    <string name="update_permission_needed">Permite instalar apps desconocidas para Auralis y luego toca Instalar.</string>
+    <string name="update_install_action">Instalar</string>
+    <string name="update_size_format">Tamaño aproximado: %1$.1f MB</string>
+
+    <!-- Accessibility / General -->
+    <string name="cd_artwork">Carátula de %1$s</string>
+    <string name="cd_more_options">Más opciones</string>
+    <string name="cd_open_settings">Abrir ajustes</string>
+    <string name="cd_back">Volver</string>
+    <string name="cd_offline_badge">Descargada por Auralis</string>
+    <string name="cd_local_badge">Archivo local del dispositivo</string>
+</resources>

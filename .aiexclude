@@ -1,0 +1,9 @@
+local.properties
+secrets.properties
+.env
+*.keystore
+*.jks
+*.keystore.base64
+*.apk
+*.aab
+google-services.json

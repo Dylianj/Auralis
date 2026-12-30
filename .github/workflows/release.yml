@@ -1,0 +1,84 @@
+name: Release Auralis
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Extract version metadata from tag
+        id: version
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          VERSION_NAME="${TAG_NAME#v}"
+          echo "APP_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      # Optional signing secrets for signed release APKs:
+      # - KEYSTORE_BASE64: Base64-encoded JKS keystore
+      # - KEYSTORE_PASSWORD: Store password (mapped to STORE_PASSWORD for app/build.gradle.kts)
+      # - KEY_ALIAS: Key alias (app/build.gradle.kts expects "upload" in the template signingConfig)
+      # - KEY_PASSWORD: Key password
+      # If KEYSTORE_BASE64 is not configured, this workflow falls back to building :app:assembleDebug.
+      - name: Build APK (signed release or debug fallback)
+        id: build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/auralis-release.jks"
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            export KEYSTORE_PATH
+            echo "Signing release APK using temporary keystore..."
+            ./gradlew :app:assembleRelease --no-daemon
+            APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          else
+            echo "KEYSTORE_BASE64 not configured; falling back to debug APK."
+            ./gradlew :app:assembleDebug --no-daemon
+            APK_PATH=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          fi
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No APK produced."
+            exit 1
+          fi
+          OUTPUT_APK="Auralis-v${APP_VERSION_NAME}.apk"
+          cp "$APK_PATH" "$OUTPUT_APK"
+          echo "apk_file=${OUTPUT_APK}" >> "$GITHUB_OUTPUT"
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/auralis-release.jks"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: ${{ steps.build.outputs.apk_file }}
