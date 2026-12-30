@@ -1,7 +1,10 @@
 package com.example.data.remote
 
+import com.example.domain.model.AudioStreamCandidate
 import com.example.domain.model.DownloadQuality
 import com.example.domain.model.StreamInfo
+import com.example.domain.model.StreamQualitySelector
+import com.example.domain.model.resolveAudioMimeAndExtension
 import kotlinx.coroutines.CancellationException
 import okhttp3.OkHttpClient
 import org.schabi.newpipe.extractor.MediaFormat
@@ -10,7 +13,6 @@ import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import java.io.IOException
-import kotlin.math.abs
 
 /**
  * Resolves playable audio stream URLs via NewPipeExtractor using the shared OkHttpClient.
@@ -41,7 +43,7 @@ class NewPipeAudioResolver(
             extractor.fetchPage()
             val streamInfo = org.schabi.newpipe.extractor.stream.StreamInfo.getInfo(extractor)
             val chosen = selectBestAudioStream(streamInfo.audioStreams, preferredQuality)
-                ?: return Result.failure(IOException("Sin flujo de audio directo."))
+                ?: return Result.failure(IOException("Sin flujo de audio progresivo directo."))
 
             val streamUrl = chosen.content.orEmpty()
             if (!streamUrl.startsWith("https://")) {
@@ -49,13 +51,14 @@ class NewPipeAudioResolver(
             }
 
             val mediaFormat = chosen.format
-            val mimeType = mediaFormat?.mimeType?.takeIf { it.isNotBlank() } ?: "audio/mp4"
-            val fileExt = when (mediaFormat) {
+            val rawMime = mediaFormat?.mimeType
+            val fallbackExt = when (mediaFormat) {
                 MediaFormat.M4A -> "m4a"
                 MediaFormat.WEBMA, MediaFormat.WEBMA_OPUS, MediaFormat.OPUS -> "webm"
                 MediaFormat.MP3 -> "mp3"
                 else -> mediaFormat?.suffix?.takeIf { it.isNotBlank() } ?: "m4a"
             }
+            val (mimeType, fileExt) = resolveAudioMimeAndExtension(rawMime, fallbackExt)
             val bitrateKbps = chosen.averageBitrate.takeIf { it > 0 } ?: preferredQuality.bitrateKbps
 
             Result.success(
@@ -84,43 +87,30 @@ class NewPipeAudioResolver(
             streams: List<AudioStream>,
             preferredQuality: DownloadQuality,
         ): AudioStream? {
+            // Strictly discard streams without direct HTTPS URL or non-PROGRESSIVE_HTTP delivery
             val progressive = streams.filter { stream ->
                 val content = stream.content.orEmpty()
-                content.startsWith("https://") &&
-                    (stream.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP || stream.deliveryMethod == null)
+                content.startsWith("https://") && stream.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP
             }
             if (progressive.isEmpty()) return null
 
-            val isPreferredCodec: (AudioStream) -> Boolean = { s ->
-                s.format == MediaFormat.M4A ||
-                    s.format == MediaFormat.WEBMA_OPUS ||
-                    s.format == MediaFormat.OPUS ||
-                    s.format == MediaFormat.WEBMA
-            }
-
-            return when (preferredQuality) {
-                DownloadQuality.BEST -> progressive.maxWithOrNull(
-                    compareBy<AudioStream> { isPreferredCodec(it) }
-                        .thenBy { it.averageBitrate },
+            val candidates = progressive.map { stream ->
+                val format = stream.format
+                val isM4a = format == MediaFormat.M4A ||
+                    format?.mimeType?.contains("mp4", ignoreCase = true) == true
+                val isOpus = format == MediaFormat.WEBMA_OPUS ||
+                    format == MediaFormat.OPUS ||
+                    format == MediaFormat.WEBMA ||
+                    format?.mimeType?.contains("webm", ignoreCase = true) == true ||
+                    format?.mimeType?.contains("opus", ignoreCase = true) == true
+                AudioStreamCandidate(
+                    payload = stream,
+                    bitrateKbps = stream.averageBitrate.coerceAtLeast(0),
+                    isM4a = isM4a,
+                    isOpusOrWebm = isOpus,
                 )
-                DownloadQuality.HIGH,
-                DownloadQuality.STANDARD,
-                -> {
-                    val target = preferredQuality.bitrateKbps
-                    val underCap = progressive.filter { it.averageBitrate in 1..target }
-                    if (underCap.isNotEmpty()) {
-                        underCap.maxWithOrNull(
-                            compareBy<AudioStream> { isPreferredCodec(it) }
-                                .thenBy { it.averageBitrate },
-                        )
-                    } else {
-                        progressive.minWithOrNull(
-                            compareBy<AudioStream> { !isPreferredCodec(it) }
-                                .thenBy { abs(it.averageBitrate - target) },
-                        )
-                    }
-                }
             }
+            return StreamQualitySelector.selectBest(candidates, preferredQuality)
         }
     }
 }

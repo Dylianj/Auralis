@@ -50,8 +50,7 @@ class TrackDownloadWorker(
         while (!isStopped) {
             val item = dao.getNextPendingQueueItem() ?: break
             processedCount++
-            val quality = DownloadQuality.entries.firstOrNull { it.bitrateKbps == item.qualityKbps }
-                ?: DownloadQuality.HIGH
+            val quality = DownloadQuality.fromBitrateKbps(item.qualityKbps)
             val notificationId = QUEUE_NOTIFICATION_ID
 
             dao.updateQueueProgress(
@@ -296,8 +295,7 @@ class TrackDownloadScheduler(
             val map = mutableMapOf<String, DownloadStatus>()
             for (item in items) {
                 if (item.trackId in map) continue
-                val quality = DownloadQuality.entries.firstOrNull { it.bitrateKbps == item.qualityKbps }
-                    ?: DownloadQuality.HIGH
+                val quality = DownloadQuality.fromBitrateKbps(item.qualityKbps)
                 map[item.trackId] = when (item.status) {
                     DownloadQueueState.PENDING -> DownloadStatus.Enqueued(quality)
                     DownloadQueueState.DOWNLOADING -> DownloadStatus.Running(item.progress, quality)

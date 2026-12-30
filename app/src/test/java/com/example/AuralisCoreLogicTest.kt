@@ -6,14 +6,20 @@ import com.example.data.update.GitHubUpdateConfig
 import com.example.data.update.VersionComparator
 import com.example.data.update.cleanChangelogMarkdown
 import com.example.data.update.shouldShowUpdatePrompt
+import com.example.domain.model.AudioStreamCandidate
+import com.example.domain.model.DownloadChunkPlanner
 import com.example.domain.model.DownloadMatchInfo
 import com.example.domain.model.DownloadQuality
 import com.example.domain.model.DownloadQueueItem
 import com.example.domain.model.DownloadQueueState
+import com.example.domain.model.PlaybackQueueNavigator
+import com.example.domain.model.QueueNavAction
 import com.example.domain.model.RepeatModeOption
+import com.example.domain.model.StreamQualitySelector
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
 import com.example.domain.model.TrackValidators
+import com.example.domain.model.resolveAudioMimeAndExtension
 import com.example.ui.util.TimeFormat
 import com.example.ui.util.bestOnColor
 import org.junit.Assert.assertEquals
@@ -245,7 +251,14 @@ class AuralisCoreLogicTest {
     fun `download quality and repeat mode defaults are valid`() {
         assertEquals(DownloadQuality.STANDARD, DownloadQuality.fromId("standard"))
         assertEquals(DownloadQuality.BEST, DownloadQuality.fromId("BEST"))
-        assertEquals(DownloadQuality.HIGH, DownloadQuality.fromId("unknown"))
+        assertEquals(DownloadQuality.BEST, DownloadQuality.fromId("unknown"))
+
+        // Legacy and current bitrate mapping
+        assertEquals(DownloadQuality.BEST, DownloadQuality.fromBitrateKbps(320))
+        assertEquals(DownloadQuality.BEST, DownloadQuality.fromBitrateKbps(256))
+        assertEquals(DownloadQuality.BEST, DownloadQuality.fromBitrateKbps(192))
+        assertEquals(DownloadQuality.HIGH, DownloadQuality.fromBitrateKbps(128))
+        assertEquals(DownloadQuality.STANDARD, DownloadQuality.fromBitrateKbps(64))
 
         assertEquals(RepeatModeOption.ALL, RepeatModeOption.OFF.next())
         assertEquals(RepeatModeOption.ONE, RepeatModeOption.ALL.next())
@@ -327,5 +340,177 @@ class AuralisCoreLogicTest {
         val raw = "## **Novedades**\n- **Audio:** Mejor extracción\n* Corrección menor"
         val cleaned = cleanChangelogMarkdown(raw)
         assertEquals("Novedades\n• Audio: Mejor extracción\n• Corrección menor", cleaned)
+    }
+
+    @Test
+    fun `PlaybackQueueNavigator handles previous threshold next wrap repeat one and shuffle`() {
+        // Previous > 3s restarts current
+        assertEquals(
+            QueueNavAction.RestartCurrent,
+            PlaybackQueueNavigator.resolvePreviousAction(
+                currentIndex = 2,
+                queueSize = 4,
+                positionMs = 3_500L,
+                repeatMode = RepeatModeOption.OFF,
+            ),
+        )
+        // Previous <= 3s goes back
+        assertEquals(
+            QueueNavAction.PlayIndex(1),
+            PlaybackQueueNavigator.resolvePreviousAction(
+                currentIndex = 2,
+                queueSize = 4,
+                positionMs = 3_000L,
+                repeatMode = RepeatModeOption.OFF,
+            ),
+        )
+        // Previous at index 0 wraps to last only when RepeatMode.ALL
+        assertEquals(
+            QueueNavAction.RestartCurrent,
+            PlaybackQueueNavigator.resolvePreviousAction(
+                currentIndex = 0,
+                queueSize = 4,
+                positionMs = 500L,
+                repeatMode = RepeatModeOption.OFF,
+            ),
+        )
+        assertEquals(
+            QueueNavAction.PlayIndex(3),
+            PlaybackQueueNavigator.resolvePreviousAction(
+                currentIndex = 0,
+                queueSize = 4,
+                positionMs = 500L,
+                repeatMode = RepeatModeOption.ALL,
+            ),
+        )
+
+        // Next / STATE_ENDED across RepeatMode OFF, ONE, ALL
+        assertEquals(
+            QueueNavAction.PlayIndex(1),
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = 0,
+                queueSize = 3,
+                repeatMode = RepeatModeOption.OFF,
+                shuffleEnabled = false,
+                autoAdvance = true,
+            ),
+        )
+        assertEquals(
+            QueueNavAction.StopAtEnd,
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = 2,
+                queueSize = 3,
+                repeatMode = RepeatModeOption.OFF,
+                shuffleEnabled = false,
+                autoAdvance = true,
+            ),
+        )
+        assertEquals(
+            QueueNavAction.PlayIndex(0),
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = 2,
+                queueSize = 3,
+                repeatMode = RepeatModeOption.ALL,
+                shuffleEnabled = false,
+                autoAdvance = true,
+            ),
+        )
+        assertEquals(
+            QueueNavAction.RestartCurrent,
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = 1,
+                queueSize = 3,
+                repeatMode = RepeatModeOption.ONE,
+                shuffleEnabled = false,
+                autoAdvance = true,
+            ),
+        )
+        // Manual skipNext on RepeatMode.ONE still advances to next track
+        assertEquals(
+            QueueNavAction.PlayIndex(2),
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = 1,
+                queueSize = 3,
+                repeatMode = RepeatModeOption.ONE,
+                shuffleEnabled = false,
+                autoAdvance = false,
+            ),
+        )
+        // Shuffle avoids repeating current index when queueSize > 1
+        assertEquals(
+            QueueNavAction.PlayIndex(2),
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = 1,
+                queueSize = 3,
+                repeatMode = RepeatModeOption.OFF,
+                shuffleEnabled = true,
+                autoAdvance = false,
+                randomIndexProvider = { 1 },
+            ),
+        )
+
+        // Prefetch index
+        assertEquals(
+            1,
+            PlaybackQueueNavigator.resolvePrefetchIndex(0, 3, RepeatModeOption.OFF, shuffleEnabled = false),
+        )
+        assertEquals(
+            0,
+            PlaybackQueueNavigator.resolvePrefetchIndex(2, 3, RepeatModeOption.ALL, shuffleEnabled = false),
+        )
+        assertEquals(
+            null,
+            PlaybackQueueNavigator.resolvePrefetchIndex(2, 3, RepeatModeOption.OFF, shuffleEnabled = false),
+        )
+        assertEquals(
+            null,
+            PlaybackQueueNavigator.resolvePrefetchIndex(0, 3, RepeatModeOption.ALL, shuffleEnabled = true),
+        )
+    }
+
+    @Test
+    fun `StreamQualitySelector never rejects lower bitrates and prefers M4A`() {
+        val lowerBitrateOnly = listOf(
+            AudioStreamCandidate("webm_160", bitrateKbps = 160, isM4a = false, isOpusOrWebm = true),
+            AudioStreamCandidate("m4a_128", bitrateKbps = 128, isM4a = true, isOpusOrWebm = false),
+        )
+        // BEST (256k target) still succeeds and prioritizes M4A compatibility
+        assertEquals("m4a_128", StreamQualitySelector.selectBest(lowerBitrateOnly, DownloadQuality.BEST))
+        // HIGH (~128k) selects M4A 128
+        assertEquals("m4a_128", StreamQualitySelector.selectBest(lowerBitrateOnly, DownloadQuality.HIGH))
+        // STANDARD (~64k) falls back to closest available without rejecting
+        assertEquals("m4a_128", StreamQualitySelector.selectBest(lowerBitrateOnly, DownloadQuality.STANDARD))
+
+        // Falls back cleanly to Opus/WebM when no M4A exists
+        val opusOnly = listOf(
+            AudioStreamCandidate("opus_64", bitrateKbps = 64, isM4a = false, isOpusOrWebm = true),
+            AudioStreamCandidate("opus_160", bitrateKbps = 160, isM4a = false, isOpusOrWebm = true),
+        )
+        assertEquals("opus_160", StreamQualitySelector.selectBest(opusOnly, DownloadQuality.BEST))
+        assertEquals("opus_64", StreamQualitySelector.selectBest(opusOnly, DownloadQuality.STANDARD))
+    }
+
+    @Test
+    fun `DownloadChunkPlanner calculates contiguous byte ranges cleanly`() {
+        assertTrue(DownloadChunkPlanner.planRanges(0L).isEmpty())
+        assertTrue(DownloadChunkPlanner.planRanges(-10L).isEmpty())
+
+        val single = DownloadChunkPlanner.planRanges(1_000L, chunkSizeBytes = 2_000L)
+        assertEquals(listOf(0L..999L), single)
+
+        val exact = DownloadChunkPlanner.planRanges(4_000L, chunkSizeBytes = 2_000L)
+        assertEquals(listOf(0L..1_999L, 2_000L..3_999L), exact)
+
+        val remainder = DownloadChunkPlanner.planRanges(5_500L, chunkSizeBytes = 2_000L)
+        assertEquals(listOf(0L..1_999L, 2_000L..3_999L, 4_000L..5_499L), remainder)
+    }
+
+    @Test
+    fun `resolveAudioMimeAndExtension maps real container formats accurately`() {
+        assertEquals("audio/mp4" to "m4a", resolveAudioMimeAndExtension("""audio/mp4; codecs="mp4a.40.2""""))
+        assertEquals("audio/webm" to "webm", resolveAudioMimeAndExtension("""audio/webm; codecs="opus""""))
+        assertEquals("audio/mpeg" to "mp3", resolveAudioMimeAndExtension("audio/mpeg"))
+        assertEquals("audio/webm" to "webm", resolveAudioMimeAndExtension(null, fallbackExtension = "webm"))
+        assertEquals("audio/mp4" to "m4a", resolveAudioMimeAndExtension("application/octet-stream"))
     }
 }

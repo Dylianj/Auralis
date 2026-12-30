@@ -12,13 +12,19 @@ enum class DownloadQuality(
     val label: String,
     val shortLabel: String,
 ) {
-    STANDARD(id = "standard", bitrateKbps = 128, label = "Estándar (128 kbps)", shortLabel = "128k"),
-    HIGH(id = "high", bitrateKbps = 192, label = "Alta (192 kbps)", shortLabel = "192k"),
-    BEST(id = "best", bitrateKbps = 320, label = "Original / Máxima (320 kbps)", shortLabel = "320k");
+    BEST(id = "best", bitrateKbps = 256, label = "Alta (Mejor disponible)", shortLabel = "Alta"),
+    HIGH(id = "high", bitrateKbps = 128, label = "Media (~128 kbps)", shortLabel = "128k"),
+    STANDARD(id = "standard", bitrateKbps = 64, label = "Ahorro (~64 kbps)", shortLabel = "64k");
 
     companion object {
         fun fromId(id: String?): DownloadQuality =
-            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: HIGH
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: BEST
+
+        fun fromBitrateKbps(kbps: Int): DownloadQuality = when {
+            kbps >= 192 -> BEST
+            kbps >= 96 -> HIGH
+            else -> STANDARD
+        }
     }
 }
 

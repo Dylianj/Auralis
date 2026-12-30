@@ -1,12 +1,15 @@
 package com.example.data.remote
 
+import com.example.domain.model.AudioStreamCandidate
 import com.example.domain.model.DownloadQuality
 import com.example.domain.model.OnlineAlbum
 import com.example.domain.model.OnlineAlbumDetail
 import com.example.domain.model.StreamInfo
+import com.example.domain.model.StreamQualitySelector
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
 import com.example.domain.model.TrackValidators
+import com.example.domain.model.resolveAudioMimeAndExtension
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -329,41 +332,27 @@ object InnerTubeParser {
         }
         if (pool.isEmpty()) return null
 
-        val targetBps = preferredQuality.bitrateKbps * 1000
-        val chosen = when (preferredQuality) {
-            DownloadQuality.BEST -> pool.maxWithOrNull(
-                compareBy<Candidate> { it.isM4a || it.isOpus }
-                    .thenBy { it.bitrateBps },
+        val selectorCandidates = pool.map { c ->
+            AudioStreamCandidate(
+                payload = c,
+                bitrateKbps = (c.bitrateBps / 1000).coerceAtLeast(0),
+                isM4a = c.isM4a,
+                isOpusOrWebm = c.isOpus,
             )
-            DownloadQuality.HIGH,
-            DownloadQuality.STANDARD,
-            -> {
-                val underCap = pool.filter { it.bitrateBps in 1..targetBps }
-                if (underCap.isNotEmpty()) {
-                    underCap.maxWithOrNull(
-                        compareBy<Candidate> { it.isM4a || it.isOpus }
-                            .thenBy { it.bitrateBps },
-                    )
-                } else {
-                    pool.minWithOrNull(
-                        compareBy<Candidate> { !it.isM4a && !it.isOpus }
-                            .thenBy { kotlin.math.abs(it.bitrateBps - targetBps) },
-                    )
-                }
-            }
-        } ?: return null
-
-        val ext = when {
+        }
+        val chosen = StreamQualitySelector.selectBest(selectorCandidates, preferredQuality) ?: return null
+        val fallbackExt = when {
             chosen.isOpus -> "webm"
             chosen.isM4a -> "m4a"
             chosen.mimeType.contains("mpeg") -> "mp3"
             else -> "m4a"
         }
+        val (normalizedMime, ext) = resolveAudioMimeAndExtension(chosen.mimeType, fallbackExt)
 
         return StreamInfo(
             trackId = videoId,
             streamUrl = chosen.url,
-            mimeType = chosen.mimeType,
+            mimeType = normalizedMime,
             bitrateKbps = if (chosen.bitrateBps > 0) (chosen.bitrateBps / 1000) else preferredQuality.bitrateKbps,
             fileExtension = ext,
             userAgent = userAgent,

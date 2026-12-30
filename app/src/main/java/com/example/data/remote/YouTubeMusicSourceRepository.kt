@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.example.data.local.prefs.UserPreferencesRepository
+import com.example.domain.model.DownloadChunkPlanner
 import com.example.domain.model.DownloadQuality
 import com.example.domain.model.OnlineAlbum
 import com.example.domain.model.OnlineAlbumDetail
@@ -14,6 +15,7 @@ import com.example.domain.model.StreamInfo
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
 import com.example.domain.model.TrackValidators
+import com.example.domain.model.resolveAudioMimeAndExtension
 import com.example.domain.repository.MusicSourceRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -64,9 +66,23 @@ class YouTubeMusicSourceRepository(
     @Volatile
     private var feedRefreshCount: Int = 0
 
+    private data class CachedStreamEntry(
+        val streamInfo: StreamInfo,
+        val resolvedAtEpochMs: Long,
+    ) {
+        fun isFresh(nowMs: Long): Boolean = (nowMs - resolvedAtEpochMs) < STREAM_CACHE_TTL_MS
+    }
+
     private val seenFeedTrackIds = ConcurrentHashMap.newKeySet<String>()
-    private val streamCache = ConcurrentHashMap<String, StreamInfo>()
+    private val streamCache = ConcurrentHashMap<String, CachedStreamEntry>()
     private val newPipeResolver = NewPipeAudioResolver(httpClient)
+
+    override fun invalidateStreamCache(trackId: String) {
+        val cleanId = trackId.removePrefix("online_").trim()
+        if (cleanId.isEmpty()) return
+        val prefix = "${cleanId}_"
+        streamCache.keys.filter { it.startsWith(prefix) }.forEach { streamCache.remove(it) }
+    }
 
     override fun clearSessionCache() {
         cachedVisitorData = null
@@ -267,22 +283,35 @@ class YouTubeMusicSourceRepository(
     override suspend fun getStreamInfo(
         trackId: String,
         preferredQuality: DownloadQuality,
+        skipPrimaryResolver: Boolean,
     ): Result<StreamInfo> = withContext(Dispatchers.IO) {
         val videoId = trackId.removePrefix("online_").trim()
         if (videoId.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Identificador de video inválido."))
         }
         val cacheKey = "${videoId}_${preferredQuality.id}"
-        streamCache[cacheKey]?.let { return@withContext Result.success(it) }
+        val now = System.currentTimeMillis()
+        if (!skipPrimaryResolver) {
+            streamCache[cacheKey]?.let { entry ->
+                if (entry.isFresh(now)) {
+                    return@withContext Result.success(entry.streamInfo)
+                } else {
+                    streamCache.remove(cacheKey)
+                }
+            }
+        }
 
         try {
-            // 1. Primary: NewPipeExtractor (OkHttp-backed)
-            val newPipeResult = newPipeResolver.resolveAudioStream(videoId, preferredQuality)
-            newPipeResult.onSuccess { streamInfo ->
-                streamCache[cacheKey] = streamInfo
-                return@withContext Result.success(streamInfo)
+            var newPipeFailure: String? = null
+            if (!skipPrimaryResolver) {
+                // 1. Primary: NewPipeExtractor (OkHttp-backed)
+                val newPipeResult = newPipeResolver.resolveAudioStream(videoId, preferredQuality)
+                newPipeResult.onSuccess { streamInfo ->
+                    streamCache[cacheKey] = CachedStreamEntry(streamInfo, System.currentTimeMillis())
+                    return@withContext Result.success(streamInfo)
+                }
+                newPipeFailure = newPipeResult.exceptionOrNull()?.message?.let { compactReason(it) }
             }
-            val newPipeFailure = newPipeResult.exceptionOrNull()?.message?.let { compactReason(it) }
 
             // 2. Fallback: InnerTube /player client chain with fresh visitorData & diagnostics
             val visitorData = ensureFreshVisitorData()
@@ -303,7 +332,9 @@ class YouTubeMusicSourceRepository(
                 },
                 leadingDiagnostic = newPipeFailure?.let { "NP: $it" },
             )
-            result.onSuccess { streamInfo -> streamCache[cacheKey] = streamInfo }
+            result.onSuccess { streamInfo ->
+                streamCache[cacheKey] = CachedStreamEntry(streamInfo, System.currentTimeMillis())
+            }
             result
         } catch (ce: CancellationException) {
             throw ce
@@ -351,150 +382,148 @@ class YouTubeMusicSourceRepository(
 
         while (attempt < 2) {
             attempt++
-            if (attempt > 1) {
-                streamCache.remove("${remoteId}_${quality.id}")
+            val forceFallback = attempt > 1
+            if (forceFallback) {
+                invalidateStreamCache(remoteId)
             }
-            val streamInfo = getStreamInfo(remoteId, quality).getOrElse { error ->
+            val streamInfo = getStreamInfo(
+                trackId = remoteId,
+                preferredQuality = quality,
+                skipPrimaryResolver = forceFallback,
+            ).getOrElse { error ->
                 return@withContext Result.failure(error)
             }
+            val (resolvedMime, resolvedExt) = resolveAudioMimeAndExtension(
+                rawMimeType = streamInfo.mimeType,
+                fallbackExtension = streamInfo.fileExtension,
+            )
             val safeTitle = TrackValidators.sanitizeFileName(track.title, "pista")
             val safeArtist = TrackValidators.sanitizeFileName(track.artist, "artista")
-            val fileName = "${safeArtist} - ${safeTitle}_${quality.shortLabel}.${streamInfo.fileExtension}"
+            val fileName = "${safeArtist} - ${safeTitle}_${quality.shortLabel}.$resolvedExt"
             val relativePath = "${Environment.DIRECTORY_MUSIC}/$DOWNLOAD_FOLDER_NAME/"
 
             var createdUri: Uri? = null
             var legacyFile: File? = null
 
             try {
-                val requestBuilder = Request.Builder()
-                    .url(streamInfo.streamUrl)
-                    .header("Accept", "audio/*,*/*;q=0.8")
-                if (streamInfo.userAgent.isNotBlank()) {
-                    requestBuilder.header("User-Agent", streamInfo.userAgent)
+                // Probe Content-Length & HTTP Range support cleanly
+                val probe = probeRemoteStream(streamInfo)
+                if ((probe.statusCode == 403 || probe.statusCode == 410) && attempt < 2) {
+                    lastError = IOException("El enlace de audio expiró o fue rechazado (HTTP ${probe.statusCode}).")
+                    continue
                 }
-                streamInfo.headers.forEach { (key, value) ->
-                    if (!key.equals("Content-Type", ignoreCase = true) &&
-                        !key.equals("User-Agent", ignoreCase = true)
-                    ) {
-                        requestBuilder.header(key, value)
-                    }
+                val (finalMime, finalExt) = resolveAudioMimeAndExtension(
+                    rawMimeType = probe.contentType ?: resolvedMime,
+                    fallbackExtension = resolvedExt,
+                )
+                val finalFileName = if (finalExt != resolvedExt) {
+                    "${safeArtist} - ${safeTitle}_${quality.shortLabel}.$finalExt"
+                } else {
+                    fileName
                 }
 
-                httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    if ((response.code == 403 || response.code == 410) && attempt < 2) {
-                        lastError = IOException("El enlace de audio expiró o fue rechazado (HTTP ${response.code}).")
-                        return@use
-                    }
-                    if (!response.isSuccessful) {
-                        throw IOException("El servidor devolvió HTTP ${response.code} al descargar.")
-                    }
-                    val body = response.body ?: throw IOException("Flujo de audio vacío.")
-                    val totalBytes = body.contentLength()
-                    val mimeType = body.contentType()?.toString()
-                        ?.takeIf { it.startsWith("audio/") }
-                        ?: streamInfo.mimeType
-
-                    val outputStream: OutputStream
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val values = ContentValues().apply {
-                            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                            put(MediaStore.Audio.Media.TITLE, track.title)
-                            put(MediaStore.Audio.Media.ARTIST, track.artist)
-                            put(MediaStore.Audio.Media.ALBUM, normalizedAlbum)
-                            put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                            put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
-                            put(MediaStore.Audio.Media.IS_MUSIC, 1)
-                            put(MediaStore.Audio.Media.IS_PENDING, 1)
-                            if (track.durationMs > 0L) {
-                                put(MediaStore.Audio.Media.DURATION, track.durationMs)
-                            }
+                val outputStream: OutputStream
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, finalFileName)
+                        put(MediaStore.Audio.Media.TITLE, track.title)
+                        put(MediaStore.Audio.Media.ARTIST, track.artist)
+                        put(MediaStore.Audio.Media.ALBUM, normalizedAlbum)
+                        put(MediaStore.Audio.Media.MIME_TYPE, finalMime)
+                        put(MediaStore.Audio.Media.RELATIVE_PATH, relativePath)
+                        put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                        put(MediaStore.Audio.Media.IS_PENDING, 1)
+                        if (track.durationMs > 0L) {
+                            put(MediaStore.Audio.Media.DURATION, track.durationMs)
                         }
-                        val uri = context.contentResolver.insert(
-                            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                            values,
-                        ) ?: throw IOException("No se pudo crear el archivo en Music/$DOWNLOAD_FOLDER_NAME/.")
-                        createdUri = uri
-                        outputStream = context.contentResolver.openOutputStream(uri)
-                            ?: throw IOException("No se pudo abrir el destino en MediaStore.")
+                    }
+                    val uri = context.contentResolver.insert(
+                        MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                        values,
+                    ) ?: throw IOException("No se pudo crear el archivo en Music/$DOWNLOAD_FOLDER_NAME/.")
+                    createdUri = uri
+                    outputStream = context.contentResolver.openOutputStream(uri)
+                        ?: throw IOException("No se pudo abrir el destino en MediaStore.")
+                } else {
+                    @Suppress("DEPRECATION")
+                    val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                    val targetDir = File(musicDir, DOWNLOAD_FOLDER_NAME)
+                    if (!targetDir.exists() && !targetDir.mkdirs()) {
+                        throw IOException("No se pudo crear la carpeta Music/$DOWNLOAD_FOLDER_NAME.")
+                    }
+                    val file = File(targetDir, finalFileName)
+                    legacyFile = file
+                    outputStream = FileOutputStream(file)
+                }
+
+                val bytesReadTotal = outputStream.use { out ->
+                    val written = if (probe.supportsRanges && probe.totalBytes > DownloadChunkPlanner.DEFAULT_CHUNK_SIZE_BYTES) {
+                        downloadChunked(streamInfo, probe.totalBytes, out, onProgress)
                     } else {
-                        @Suppress("DEPRECATION")
-                        val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
-                        val targetDir = File(musicDir, DOWNLOAD_FOLDER_NAME)
-                        if (!targetDir.exists() && !targetDir.mkdirs()) {
-                            throw IOException("No se pudo crear la carpeta Music/$DOWNLOAD_FOLDER_NAME.")
-                        }
-                        val file = File(targetDir, fileName)
-                        legacyFile = file
-                        outputStream = FileOutputStream(file)
+                        downloadDirect(streamInfo, probe.totalBytes, out, onProgress)
                     }
+                    out.flush()
+                    written
+                }
 
-                    var bytesReadTotal = 0L
-                    var lastReportedProgress = -1
-                    outputStream.use { out ->
-                        body.byteStream().use { input ->
-                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                            while (true) {
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                out.write(buffer, 0, read)
-                                bytesReadTotal += read
-                                if (totalBytes > 0L) {
-                                    val percent = ((bytesReadTotal * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                    if (percent != lastReportedProgress && (percent - lastReportedProgress >= 2 || percent == 99)) {
-                                        lastReportedProgress = percent
-                                        onProgress(percent)
-                                    }
-                                }
-                            }
-                            out.flush()
-                        }
-                    }
+                if (bytesReadTotal <= 0L) {
+                    throw IOException("El archivo descargado está vacío.")
+                }
 
-                    val finalUriString = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val uri = requireNotNull(createdUri)
-                        context.contentResolver.update(
-                            uri,
-                            ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
-                            null,
-                            null,
-                        )
-                        uri.toString()
-                    } else {
-                        val file = requireNotNull(legacyFile)
-                        val values = ContentValues().apply {
-                            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-                            put(MediaStore.Audio.Media.TITLE, track.title)
-                            put(MediaStore.Audio.Media.ARTIST, track.artist)
-                            put(MediaStore.Audio.Media.ALBUM, normalizedAlbum)
-                            put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
-                            put(MediaStore.Audio.Media.IS_MUSIC, 1)
-                            put(MediaStore.Audio.Media.SIZE, bytesReadTotal)
-                            @Suppress("DEPRECATION")
-                            put(MediaStore.Audio.Media.DATA, file.absolutePath)
-                        }
-                        val inserted = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
-                        inserted?.toString() ?: Uri.fromFile(file).toString()
-                    }
-
-                    onProgress(100)
-                    return@withContext Result.success(
-                        track.copy(
-                            id = "dl_$remoteId",
-                            remoteTrackId = remoteId,
-                            album = normalizedAlbum,
-                            contentUri = finalUriString,
-                            sourceType = TrackSourceType.APP_DOWNLOAD,
-                            qualityKbps = quality.bitrateKbps,
-                            relativePath = relativePath,
-                            fileSizeBytes = bytesReadTotal,
-                            mimeType = mimeType,
-                            addedAtUtcMs = System.currentTimeMillis(),
-                        ),
+                val finalUriString = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val uri = requireNotNull(createdUri)
+                    context.contentResolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                        null,
+                        null,
                     )
+                    // Verify MediaStore URI is readable by ExoPlayer
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.close()
+                        ?: throw IOException("El archivo guardado no es legible en MediaStore.")
+                    uri.toString()
+                } else {
+                    val file = requireNotNull(legacyFile)
+                    val values = ContentValues().apply {
+                        put(MediaStore.Audio.Media.DISPLAY_NAME, finalFileName)
+                        put(MediaStore.Audio.Media.TITLE, track.title)
+                        put(MediaStore.Audio.Media.ARTIST, track.artist)
+                        put(MediaStore.Audio.Media.ALBUM, normalizedAlbum)
+                        put(MediaStore.Audio.Media.MIME_TYPE, finalMime)
+                        put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                        put(MediaStore.Audio.Media.SIZE, bytesReadTotal)
+                        @Suppress("DEPRECATION")
+                        put(MediaStore.Audio.Media.DATA, file.absolutePath)
+                    }
+                    val inserted = context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                    inserted?.toString() ?: Uri.fromFile(file).toString()
                 }
+
+                onProgress(100)
+                return@withContext Result.success(
+                    track.copy(
+                        id = "dl_$remoteId",
+                        remoteTrackId = remoteId,
+                        album = normalizedAlbum,
+                        contentUri = finalUriString,
+                        sourceType = TrackSourceType.APP_DOWNLOAD,
+                        qualityKbps = streamInfo.bitrateKbps.takeIf { it > 0 } ?: quality.bitrateKbps,
+                        relativePath = relativePath,
+                        fileSizeBytes = bytesReadTotal,
+                        mimeType = finalMime,
+                        addedAtUtcMs = System.currentTimeMillis(),
+                    ),
+                )
             } catch (ce: CancellationException) {
                 cleanupPartial(createdUri, legacyFile)
                 throw ce
+            } catch (e: HttpStatusException) {
+                cleanupPartial(createdUri, legacyFile)
+                lastError = e
+                if ((e.code == 403 || e.code == 410) && attempt < 2) {
+                    continue
+                }
+                break
             } catch (e: Exception) {
                 cleanupPartial(createdUri, legacyFile)
                 lastError = e
@@ -502,6 +531,163 @@ class YouTubeMusicSourceRepository(
             }
         }
         Result.failure(lastError ?: IOException("No se pudo descargar la canción de YouTube Music."))
+    }
+
+    private class HttpStatusException(val code: Int, message: String) : IOException(message)
+
+    private data class StreamProbe(
+        val statusCode: Int,
+        val totalBytes: Long,
+        val supportsRanges: Boolean,
+        val contentType: String?,
+    )
+
+    private fun buildStreamRequest(streamInfo: StreamInfo, rangeHeader: String? = null): Request.Builder {
+        val builder = Request.Builder()
+            .url(streamInfo.streamUrl)
+            .header("Accept", "audio/*,*/*;q=0.8")
+        if (streamInfo.userAgent.isNotBlank()) {
+            builder.header("User-Agent", streamInfo.userAgent)
+        }
+        streamInfo.headers.forEach { (key, value) ->
+            if (!key.equals("Content-Type", ignoreCase = true) &&
+                !key.equals("User-Agent", ignoreCase = true) &&
+                !key.equals("Range", ignoreCase = true)
+            ) {
+                builder.header(key, value)
+            }
+        }
+        if (!rangeHeader.isNullOrBlank()) {
+            builder.header("Range", rangeHeader)
+        }
+        return builder
+    }
+
+    private fun probeRemoteStream(streamInfo: StreamInfo): StreamProbe {
+        return try {
+            val req = buildStreamRequest(streamInfo, rangeHeader = "bytes=0-0").get().build()
+            httpClient.newCall(req).execute().use { response ->
+                val contentRange = response.header("Content-Range")
+                val parsedTotalFromRange = contentRange
+                    ?.substringAfter('/', missingDelimiterValue = "")
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?: -1L
+                val total = if (parsedTotalFromRange > 0L) {
+                    parsedTotalFromRange
+                } else {
+                    response.header("Content-Length")?.toLongOrNull() ?: -1L
+                }
+                val supportsRanges = response.code == 206 ||
+                    response.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+                val mime = response.body?.contentType()?.toString()?.takeIf { it.startsWith("audio/") }
+                StreamProbe(
+                    statusCode = response.code,
+                    totalBytes = total,
+                    supportsRanges = supportsRanges,
+                    contentType = mime,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            StreamProbe(statusCode = 0, totalBytes = -1L, supportsRanges = false, contentType = null)
+        }
+    }
+
+    private suspend fun downloadChunked(
+        streamInfo: StreamInfo,
+        totalBytes: Long,
+        out: OutputStream,
+        onProgress: suspend (Int) -> Unit,
+    ): Long {
+        val ranges = DownloadChunkPlanner.planRanges(totalBytes)
+        val buffer = ByteArray(DownloadChunkPlanner.IO_BUFFER_SIZE_BYTES)
+        var bytesWritten = 0L
+        var lastReported = -1
+
+        for (range in ranges) {
+            val req = buildStreamRequest(
+                streamInfo = streamInfo,
+                rangeHeader = "bytes=${range.first}-${range.last}",
+            ).get().build()
+
+            httpClient.newCall(req).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw HttpStatusException(response.code, "El servidor devolvió HTTP ${response.code} al descargar.")
+                }
+                val body = response.body ?: throw IOException("Bloque de audio vacío.")
+                if (response.code == 200 && range.first == 0L) {
+                    // Server ignored Range header; stream entire response once and stop
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            out.write(buffer, 0, read)
+                            bytesWritten += read
+                            if (totalBytes > 0L) {
+                                val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                if (pct != lastReported && (pct - lastReported >= 2 || pct == 99)) {
+                                    lastReported = pct
+                                    onProgress(pct)
+                                }
+                            }
+                        }
+                    }
+                    return bytesWritten
+                }
+                body.byteStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        out.write(buffer, 0, read)
+                        bytesWritten += read
+                        val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                        if (pct != lastReported && (pct - lastReported >= 2 || pct == 99)) {
+                            lastReported = pct
+                            onProgress(pct)
+                        }
+                    }
+                }
+            }
+        }
+        return bytesWritten
+    }
+
+    private suspend fun downloadDirect(
+        streamInfo: StreamInfo,
+        expectedTotalBytes: Long,
+        out: OutputStream,
+        onProgress: suspend (Int) -> Unit,
+    ): Long {
+        val req = buildStreamRequest(streamInfo).get().build()
+        val buffer = ByteArray(DownloadChunkPlanner.IO_BUFFER_SIZE_BYTES)
+        var bytesWritten = 0L
+        var lastReported = -1
+
+        httpClient.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw HttpStatusException(response.code, "El servidor devolvió HTTP ${response.code} al descargar.")
+            }
+            val body = response.body ?: throw IOException("Flujo de audio vacío.")
+            val totalBytes = body.contentLength().takeIf { it > 0L } ?: expectedTotalBytes
+            body.byteStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    out.write(buffer, 0, read)
+                    bytesWritten += read
+                    if (totalBytes > 0L) {
+                        val pct = ((bytesWritten * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                        if (pct != lastReported && (pct - lastReported >= 2 || pct == 99)) {
+                            lastReported = pct
+                            onProgress(pct)
+                        }
+                    }
+                }
+            }
+        }
+        return bytesWritten
     }
 
     private fun executeInnerTubePost(
@@ -595,6 +781,7 @@ class YouTubeMusicSourceRepository(
             "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14; en_US; Pixel 8 Build/AP2A.240905.003; Cronet/129.0.6668.50) gzip"
 
         const val DEFAULT_SIGNATURE_TIMESTAMP = 20073
+        private const val STREAM_CACHE_TTL_MS = 45L * 60L * 1000L
         private const val CPN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 

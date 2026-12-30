@@ -280,8 +280,8 @@ class AuralisInnerTubeAndMigrationTest {
 
         val high = InnerTubeParser.parsePlayerStream(playerJson, "vid_x", DownloadQuality.HIGH)
         assertNotNull(high)
-        assertEquals("https://rr1.googlevideo.com/opus_165", high!!.streamUrl)
-        assertEquals("webm", high.fileExtension)
+        assertEquals("https://rr1.googlevideo.com/m4a_128", high!!.streamUrl)
+        assertEquals("m4a", high.fileExtension)
 
         val best = InnerTubeParser.parsePlayerStream(playerJson, "vid_x", DownloadQuality.BEST)
         assertNotNull(best)
