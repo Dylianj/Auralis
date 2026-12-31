@@ -72,6 +72,9 @@ interface AuralisDao {
     @Query("DELETE FROM download_queue WHERE status = 'COMPLETED'")
     suspend fun clearCompletedQueueItems()
 
+    @Query("DELETE FROM download_queue WHERE status IN ('FAILED', 'CANCELLED')")
+    suspend fun clearFailedAndCancelledQueueItems()
+
     @Query("DELETE FROM download_queue WHERE id = :id")
     suspend fun deleteQueueItem(id: Long)
 
@@ -116,4 +119,14 @@ interface AuralisDao {
 
     @Query("DELETE FROM liked_tracks WHERE trackId = :trackId")
     suspend fun deleteLikedTrack(trackId: String)
+
+    // Recent Items (v4) for Focused Search carousel
+    @Query("SELECT * FROM recent_items ORDER BY viewedAtEpochMs DESC LIMIT :limit")
+    fun observeRecentItems(limit: Int = 15): Flow<List<RecentItemEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRecentItem(entity: RecentItemEntity)
+
+    @Query("DELETE FROM recent_items")
+    suspend fun clearRecentItems()
 }

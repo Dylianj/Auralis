@@ -46,6 +46,7 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -151,12 +152,24 @@ fun AuralisApp(viewModel: AuralisViewModel) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
 
+        val isFocusedSearchOpen = selectedTab == AuralisTab.ONLINE && onlineState.isSearchFocused
+
         Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                SnackbarHost(hostState = snackbarHostState) { data ->
+                    Snackbar(
+                        snackbarData = data,
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        actionColor = MaterialTheme.colorScheme.tertiary,
+                        shape = RoundedCornerShape(16.dp),
+                    )
+                }
+            },
             containerColor = MaterialTheme.colorScheme.background,
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
-                if (!useRail && !isPlayerExpanded) {
+                if (!useRail && !isPlayerExpanded && !isFocusedSearchOpen) {
                     Surface(
                         color = MaterialTheme.colorScheme.background,
                         modifier = Modifier.fillMaxWidth(),
@@ -228,11 +241,16 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                             isPlaying = playbackState.isPlaying,
                             likedTrackIds = likedTrackIds,
                             bottomContentPadding = contentBottomPadding,
+                            onOpenFocusedSearch = viewModel::openFocusedSearch,
+                            onCloseFocusedSearch = viewModel::closeFocusedSearch,
                             onQueryChange = viewModel::onSearchQueryChange,
+                            onFillSearchQuery = viewModel::fillSearchQuery,
+                            onClearSearchInput = viewModel::clearSearchInputOnly,
                             onSearchSubmit = viewModel::submitSearch,
                             onClearSearch = viewModel::clearSearch,
                             onRemoveHistoryItem = viewModel::removeSearchHistoryItem,
                             onClearHistory = viewModel::clearSearchHistory,
+                            onOpenRecentItem = viewModel::openRecentMediaItem,
                             onRetry = {
                                 if (onlineState.isShowingSearch) {
                                     viewModel.submitSearch(onlineState.activeSearchQuery)
@@ -365,6 +383,7 @@ fun AuralisApp(viewModel: AuralisViewModel) {
             onCancelItem = viewModel::cancelQueueItem,
             onRetryItem = viewModel::retryQueueItem,
             onClearCompleted = viewModel::clearCompletedQueue,
+            onClearFailedAndCancelled = viewModel::clearFailedAndCancelledQueue,
             onDismiss = { viewModel.setDownloadQueueVisible(false) },
         )
     }

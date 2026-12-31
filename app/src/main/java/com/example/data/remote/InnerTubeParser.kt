@@ -236,11 +236,8 @@ object InnerTubeParser {
         val twoRowItems = mutableListOf<JSONObject>()
         collectRenderers(root, "musicTwoRowItemRenderer", twoRowItems)
         for (item in twoRowItems) {
-            val watchEndpoint = item.optJSONObject("navigationEndpoint")
-                ?.optJSONObject("watchEndpoint")
-                ?: continue
-            val videoId = watchEndpoint.optString("videoId").trim()
-            if (videoId.isEmpty() || !seenIds.add(videoId)) continue
+            val videoId = extractTwoRowVideoId(item) ?: continue
+            if (!seenIds.add(videoId)) continue
 
             val title = readRunsText(item.optJSONObject("title")).ifBlank { "Sin título" }
             val subRuns = readRunsList(item.optJSONObject("subtitle"))
@@ -260,6 +257,32 @@ object InnerTubeParser {
             )
         }
         return result
+    }
+
+    private fun extractTwoRowVideoId(item: JSONObject): String? {
+        item.optJSONObject("navigationEndpoint")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
+
+        val overlayContainers = listOfNotNull(
+            item.optJSONObject("thumbnailOverlay"),
+            item.optJSONObject("overlay"),
+        )
+        for (container in overlayContainers) {
+            container.optJSONObject("musicItemThumbnailOverlayRenderer")
+                ?.optJSONObject("content")
+                ?.optJSONObject("musicPlayButtonRenderer")
+                ?.optJSONObject("playNavigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+        }
+        return null
     }
 
     fun parseAlbumDetail(jsonString: String, fallbackAlbumId: String): OnlineAlbumDetail {

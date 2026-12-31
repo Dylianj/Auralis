@@ -21,6 +21,7 @@ import com.example.data.local.prefs.UserPreferencesRepository
 import com.example.data.remote.LrclibLyricsRepository
 import com.example.domain.model.LyricsData
 import com.example.domain.model.PlaybackQueueNavigator
+import com.example.domain.model.PlaybackQueueState
 import com.example.domain.model.QueueNavAction
 import com.example.domain.model.RepeatModeOption
 import com.example.domain.model.Track
@@ -96,8 +97,7 @@ class PlaybackController(
     private var lastPlayerErrorWasRetried = false
     private var hasPlayedCurrentTrack = false
     private var consecutiveFailures = 0
-    private var shuffledOrder: List<Int> = emptyList()
-    private var shuffledPosition: Int = -1
+    private var queueState = PlaybackQueueState()
 
     private val retriedTrackIds = mutableSetOf<String>()
 
@@ -112,15 +112,11 @@ class PlaybackController(
     private val transportDelegate = object : AuralisPlaybackService.TransportDelegate {
         override fun hasNext(): Boolean {
             val s = _state.value
-            if (s.queue.isEmpty() || s.currentIndex < 0) return false
-            val action = PlaybackQueueNavigator.resolveNextAction(
-                currentIndex = s.currentIndex,
-                queueSize = s.queue.size,
+            if (queueState.activeQueue.isEmpty() || queueState.currentIndex < 0) return false
+            val action = PlaybackQueueNavigator.navigateNext(
+                state = queueState,
                 repeatMode = s.repeatMode,
-                shuffleEnabled = s.shuffleEnabled,
                 autoAdvance = false,
-                shuffleOrder = shuffledOrder,
-                shuffledPosition = shuffledPosition,
             )
             return action !is QueueNavAction.StopAtEnd
         }
@@ -222,12 +218,11 @@ class PlaybackController(
                 lastPlayerErrorWasRetried = true
                 val remoteId = current.remoteTrackId ?: current.id.removePrefix("online_")
                 musicSourceRepository.invalidateStreamCache(remoteId)
-                playTrackInternal(
-                    track = current.copy(contentUri = ""),
-                    queue = currentQueue.ifEmpty { listOf(current) },
+                playAtActiveIndex(
+                    index = queueState.currentIndex.coerceAtLeast(0),
+                    forceClearOnlineUri = true,
                     skipPrimaryResolver = true,
                     isRetry = true,
-                    keepShuffleOrder = true,
                 )
                 return
             }
@@ -275,6 +270,7 @@ class PlaybackController(
             val prefs = preferencesRepository.preferencesFlow.first()
             applyRepeatModeToPlayer(controller, prefs.repeatMode)
             controller.shuffleModeEnabled = false
+            queueState = queueState.copy(shuffleEnabled = prefs.shuffleEnabled)
             _state.update {
                 it.copy(
                     shuffleEnabled = prefs.shuffleEnabled,
@@ -294,52 +290,45 @@ class PlaybackController(
 
     /**
      * Starts playback from any list, placing [track] at index 0 followed by the remaining tracks.
+     * Respects current shuffle setting by maintaining both originalQueue and activeQueue.
      */
     fun playTrack(track: Track, queue: List<Track> = listOf(track)) {
-        val reorderedQueue = PlaybackQueueNavigator.buildQueueStartingWith(track, queue)
         consecutiveFailures = 0
-        if (_state.value.shuffleEnabled) {
-            shuffledOrder = PlaybackQueueNavigator.buildShuffledOrder(
-                queueSize = reorderedQueue.size,
-                currentIndex = 0,
-            )
-            shuffledPosition = 0
-        } else {
-            shuffledOrder = emptyList()
-            shuffledPosition = -1
-        }
-        playTrackInternal(
-            track = reorderedQueue.first(),
-            queue = reorderedQueue,
+        queueState = PlaybackQueueNavigator.startQueue(
+            selected = track,
+            sourceList = queue,
+            shuffleEnabled = _state.value.shuffleEnabled,
+        )
+        queueState.originalQueue.forEach { trackRegistry[it.id] = it }
+        playAtActiveIndex(
+            index = 0,
+            forceClearOnlineUri = false,
             skipPrimaryResolver = false,
             isRetry = false,
-            keepShuffleOrder = true,
         )
     }
 
-    private fun playTrackInternal(
-        track: Track,
-        queue: List<Track>,
+    private fun playAtActiveIndex(
+        index: Int,
+        forceClearOnlineUri: Boolean,
         skipPrimaryResolver: Boolean,
         isRetry: Boolean,
-        keepShuffleOrder: Boolean,
     ) {
-        val effectiveQueue = if (queue.isEmpty()) listOf(track) else queue
-        val startIndex = effectiveQueue.indexOfFirst { it.id == track.id }
-            .takeIf { it >= 0 } ?: 0
-        effectiveQueue.forEach { trackRegistry[it.id] = it }
+        val activeQueue = queueState.activeQueue
+        val rawTarget = activeQueue.getOrNull(index) ?: return
+        val target = if (forceClearOnlineUri && rawTarget.sourceType == TrackSourceType.ONLINE) {
+            rawTarget.copy(contentUri = "")
+        } else {
+            rawTarget
+        }
+        queueState = queueState.copy(currentIndex = index)
+        activeQueue.forEach { trackRegistry[it.id] = it }
 
         if (!isRetry) {
             retriedTrackIds.clear()
             lastPlayerErrorWasRetried = false
         }
         hasPlayedCurrentTrack = false
-
-        if (!keepShuffleOrder && _state.value.shuffleEnabled) {
-            syncShufflePointerToIndex(effectiveQueue.size, startIndex)
-        }
-
-        val target = effectiveQueue[startIndex]
 
         // Local / downloaded tracks MUST bypass YouTubeMusicSourceRepository and be verified first
         if (target.hasLocalUri || target.sourceType != TrackSourceType.ONLINE) {
@@ -358,8 +347,8 @@ class PlaybackController(
             _state.update {
                 it.copy(
                     currentTrack = target,
-                    queue = effectiveQueue,
-                    currentIndex = startIndex,
+                    queue = queueState.activeQueue,
+                    currentIndex = index,
                     durationMs = target.durationMs,
                     positionMs = 0L,
                     isBuffering = true,
@@ -380,8 +369,8 @@ class PlaybackController(
                         )
                         return@launch
                     }
-                    dispatchQueue(effectiveQueue, startIndex)
-                    prefetchNextTrack(effectiveQueue, startIndex)
+                    dispatchQueue(queueState.activeQueue, index)
+                    prefetchNextTrack()
                 } catch (ce: CancellationException) {
                     throw ce
                 }
@@ -397,8 +386,8 @@ class PlaybackController(
             _state.update {
                 it.copy(
                     currentTrack = target,
-                    queue = effectiveQueue,
-                    currentIndex = startIndex,
+                    queue = queueState.activeQueue,
+                    currentIndex = index,
                     durationMs = target.durationMs,
                     positionMs = 0L,
                     isBuffering = true,
@@ -423,24 +412,24 @@ class PlaybackController(
                                 headers = streamInfo.headers,
                             )
                             val resolvedTrack = target.copy(contentUri = streamInfo.streamUrl)
-                            val updatedQueue = effectiveQueue.toMutableList().apply {
-                                this[startIndex] = resolvedTrack
-                            }
+                            queueState = PlaybackQueueNavigator.replaceTrack(queueState, resolvedTrack)
+                            val resolvedIdx = queueState.activeQueue.indexOfFirst { it.id == resolvedTrack.id }
+                                .takeIf { it >= 0 } ?: index
+                            queueState = queueState.copy(currentIndex = resolvedIdx)
                             trackRegistry[resolvedTrack.id] = resolvedTrack
                             lastPlayerErrorWasRetried = false
-                            dispatchQueue(updatedQueue, startIndex)
-                            prefetchNextTrack(updatedQueue, startIndex)
+                            dispatchQueue(queueState.activeQueue, resolvedIdx)
+                            prefetchNextTrack()
                         },
                         onFailure = { error ->
                             lastPlayerErrorWasRetried = false
                             if (!isRetry && retriedTrackIds.add(target.id)) {
                                 musicSourceRepository.invalidateStreamCache(remoteId)
-                                playTrackInternal(
-                                    track = target.copy(contentUri = ""),
-                                    queue = effectiveQueue,
+                                playAtActiveIndex(
+                                    index = queueState.currentIndex.coerceAtLeast(0),
+                                    forceClearOnlineUri = true,
                                     skipPrimaryResolver = true,
                                     isRetry = true,
-                                    keepShuffleOrder = true,
                                 )
                             } else {
                                 handlePlaybackFailure(
@@ -459,8 +448,8 @@ class PlaybackController(
 
         streamResolveJob?.cancel()
         localCheckJob?.cancel()
-        dispatchQueue(effectiveQueue, startIndex)
-        prefetchNextTrack(effectiveQueue, startIndex)
+        dispatchQueue(queueState.activeQueue, index)
+        prefetchNextTrack()
     }
 
     private fun verifyLocalUriReadable(uriString: String): Boolean {
@@ -556,33 +545,13 @@ class PlaybackController(
 
     fun jumpToQueueIndex(index: Int) {
         consecutiveFailures = 0
-        jumpToQueueIndexInternal(index, keepShufflePointer = false)
-    }
-
-    private fun jumpToQueueIndexInternal(index: Int, keepShufflePointer: Boolean) {
-        val queue = _state.value.queue
-        val track = queue.getOrNull(index) ?: return
-        if (!keepShufflePointer && _state.value.shuffleEnabled) {
-            syncShufflePointerToIndex(queue.size, index)
-        }
-        val target = if (track.sourceType == TrackSourceType.ONLINE) track.copy(contentUri = "") else track
-        playTrackInternal(
-            track = target,
-            queue = queue,
+        if (index !in queueState.activeQueue.indices) return
+        playAtActiveIndex(
+            index = index,
+            forceClearOnlineUri = true,
             skipPrimaryResolver = false,
             isRetry = false,
-            keepShuffleOrder = true,
         )
-    }
-
-    private fun syncShufflePointerToIndex(queueSize: Int, index: Int) {
-        val existingPos = shuffledOrder.indexOf(index)
-        if (shuffledOrder.size == queueSize && existingPos >= 0) {
-            shuffledPosition = existingPos
-        } else {
-            shuffledOrder = PlaybackQueueNavigator.buildShuffledOrder(queueSize, index)
-            shuffledPosition = 0
-        }
     }
 
     fun togglePlayPause() {
@@ -608,17 +577,10 @@ class PlaybackController(
     private fun skipNext(autoAdvance: Boolean, resetFailureCounter: Boolean) {
         if (resetFailureCounter) consecutiveFailures = 0
         val s = _state.value
-        if (s.shuffleEnabled && s.queue.isNotEmpty() && shuffledOrder.size != s.queue.size) {
-            syncShufflePointerToIndex(s.queue.size, s.currentIndex.coerceAtLeast(0))
-        }
-        val action = PlaybackQueueNavigator.resolveNextAction(
-            currentIndex = s.currentIndex,
-            queueSize = s.queue.size,
+        val action = PlaybackQueueNavigator.navigateNext(
+            state = queueState,
             repeatMode = s.repeatMode,
-            shuffleEnabled = s.shuffleEnabled,
             autoAdvance = autoAdvance,
-            shuffleOrder = shuffledOrder,
-            shuffledPosition = shuffledPosition,
         )
         when (action) {
             QueueNavAction.RestartCurrent -> {
@@ -628,11 +590,12 @@ class PlaybackController(
                 _state.update { it.copy(positionMs = 0L, errorMessage = null) }
             }
             is QueueNavAction.PlayIndex -> {
-                if (s.shuffleEnabled && shuffledOrder.size == s.queue.size) {
-                    val nextPos = shuffledOrder.indexOf(action.index)
-                    if (nextPos >= 0) shuffledPosition = nextPos
-                }
-                jumpToQueueIndexInternal(action.index, keepShufflePointer = true)
+                playAtActiveIndex(
+                    index = action.index,
+                    forceClearOnlineUri = true,
+                    skipPrimaryResolver = false,
+                    isRetry = false,
+                )
             }
             QueueNavAction.StopAtEnd -> {
                 if (autoAdvance) {
@@ -645,17 +608,11 @@ class PlaybackController(
     fun skipPrevious() {
         consecutiveFailures = 0
         val s = _state.value
-        if (s.shuffleEnabled && s.queue.isNotEmpty() && shuffledOrder.size != s.queue.size) {
-            syncShufflePointerToIndex(s.queue.size, s.currentIndex.coerceAtLeast(0))
-        }
         val currentPos = mediaController?.currentPosition?.coerceAtLeast(0L) ?: s.positionMs
-        val action = PlaybackQueueNavigator.resolvePreviousAction(
-            currentIndex = s.currentIndex,
-            queueSize = s.queue.size,
+        val action = PlaybackQueueNavigator.navigatePrevious(
+            state = queueState,
             positionMs = currentPos,
             repeatMode = s.repeatMode,
-            shuffleOrder = if (s.shuffleEnabled) shuffledOrder else emptyList(),
-            shuffledPosition = if (s.shuffleEnabled) shuffledPosition else -1,
         )
         when (action) {
             QueueNavAction.RestartCurrent -> {
@@ -664,35 +621,34 @@ class PlaybackController(
                 _state.update { it.copy(positionMs = 0L, errorMessage = null) }
             }
             is QueueNavAction.PlayIndex -> {
-                if (s.shuffleEnabled && shuffledOrder.size == s.queue.size) {
-                    val prevPos = shuffledOrder.indexOf(action.index)
-                    if (prevPos >= 0) shuffledPosition = prevPos
-                }
-                jumpToQueueIndexInternal(action.index, keepShufflePointer = true)
+                playAtActiveIndex(
+                    index = action.index,
+                    forceClearOnlineUri = true,
+                    skipPrimaryResolver = false,
+                    isRetry = false,
+                )
             }
             QueueNavAction.StopAtEnd -> Unit
         }
     }
 
+    /**
+     * YouTube Music-style shuffle toggle:
+     * Never interrupts or changes the currently playing song.
+     */
     fun toggleShuffle() {
-        val s = _state.value
-        val next = !s.shuffleEnabled
-        if (next) {
-            shuffledOrder = PlaybackQueueNavigator.buildShuffledOrder(
-                queueSize = s.queue.size,
-                currentIndex = s.currentIndex.coerceAtLeast(0),
-            )
-            shuffledPosition = if (shuffledOrder.isNotEmpty()) 0 else -1
-        } else {
-            shuffledOrder = emptyList()
-            shuffledPosition = -1
-        }
+        val updated = PlaybackQueueNavigator.toggleShuffle(queueState)
+        queueState = updated
         mediaController?.shuffleModeEnabled = false
-        _state.update { it.copy(shuffleEnabled = next) }
-        scope.launch { preferencesRepository.setShuffleEnabled(next) }
-        if (s.queue.isNotEmpty() && s.currentIndex >= 0) {
-            prefetchNextTrack(s.queue, s.currentIndex)
+        _state.update {
+            it.copy(
+                shuffleEnabled = updated.shuffleEnabled,
+                queue = updated.activeQueue,
+                currentIndex = updated.currentIndex,
+            )
         }
+        scope.launch { preferencesRepository.setShuffleEnabled(updated.shuffleEnabled) }
+        prefetchNextTrack()
     }
 
     fun cycleRepeatMode() {
@@ -700,10 +656,7 @@ class PlaybackController(
         mediaController?.let { applyRepeatModeToPlayer(it, next) }
         _state.update { it.copy(repeatMode = next) }
         scope.launch { preferencesRepository.setRepeatMode(next) }
-        val s = _state.value
-        if (s.queue.isNotEmpty() && s.currentIndex >= 0) {
-            prefetchNextTrack(s.queue, s.currentIndex)
-        }
+        prefetchNextTrack()
     }
 
     fun setSleepTimer(minutes: Int?) {
@@ -754,17 +707,13 @@ class PlaybackController(
         mediaController = null
     }
 
-    private fun prefetchNextTrack(queue: List<Track>, currentIndex: Int) {
+    private fun prefetchNextTrack() {
         val s = _state.value
         val nextIndex = PlaybackQueueNavigator.resolvePrefetchIndex(
-            currentIndex = currentIndex,
-            queueSize = queue.size,
+            state = queueState,
             repeatMode = s.repeatMode,
-            shuffleEnabled = s.shuffleEnabled,
-            shuffleOrder = shuffledOrder,
-            shuffledPosition = shuffledPosition,
         ) ?: return
-        val nextTrack = queue.getOrNull(nextIndex) ?: return
+        val nextTrack = queueState.activeQueue.getOrNull(nextIndex) ?: return
         if (nextTrack.sourceType != TrackSourceType.ONLINE) return
 
         prefetchJob?.cancel()
@@ -810,6 +759,15 @@ class PlaybackController(
             controller.currentMediaItemIndex.coerceAtLeast(0)
         } else {
             existingState.currentIndex
+        }
+
+        if (shouldRestoreQueue && restoredQueue.isNotEmpty()) {
+            queueState = PlaybackQueueState(
+                originalQueue = restoredQueue,
+                activeQueue = restoredQueue,
+                currentIndex = resolvedIndex,
+                shuffleEnabled = existingState.shuffleEnabled,
+            )
         }
 
         _state.update {

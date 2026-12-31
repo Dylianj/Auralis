@@ -29,6 +29,15 @@ class GitHubUpdateRepository(
                 .build()
 
             httpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    val listRelease = fetchFirstPublishedRelease()
+                    if (listRelease != null) {
+                        return@withContext Result.success(listRelease)
+                    }
+                    return@withContext Result.failure(
+                        IOException("No se encontraron lanzamientos publicados en GitHub."),
+                    )
+                }
                 if (!response.isSuccessful) {
                     return@withContext Result.failure(
                         IOException("GitHub devolvió HTTP ${response.code} al comprobar actualizaciones."),
@@ -47,6 +56,27 @@ class GitHubUpdateRepository(
             Result.failure(IOException("No se pudo conectar con GitHub: ${e.message ?: "error de red"}", e))
         } catch (e: Exception) {
             Result.failure(IOException("Error al leer la información de actualización: ${e.message ?: "error"}", e))
+        }
+    }
+
+    private fun fetchFirstPublishedRelease(): GitHubReleaseInfo? {
+        val listUrl = "https://api.github.com/repos/${GitHubUpdateConfig.OWNER}/${GitHubUpdateConfig.REPO}/releases?per_page=5"
+        val req = Request.Builder()
+            .url(listUrl)
+            .header("Accept", GitHubUpdateConfig.ACCEPT_HEADER)
+            .header("User-Agent", GitHubUpdateConfig.USER_AGENT)
+            .get()
+            .build()
+        return httpClient.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val body = response.body?.string().orEmpty()
+            val array = runCatching { org.json.JSONArray(body) }.getOrNull() ?: return null
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                if (item.optBoolean("draft", false)) continue
+                parseLatestReleaseJson(item.toString())?.let { return it }
+            }
+            null
         }
     }
 

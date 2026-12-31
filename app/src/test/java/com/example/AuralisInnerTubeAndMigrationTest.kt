@@ -2,16 +2,21 @@ package com.example
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.db.AuralisDatabase
+import com.example.data.local.db.DownloadQueueEntity
+import com.example.data.local.db.SearchHistoryEntity
 import com.example.data.remote.InnerTubeParser
 import com.example.data.remote.YouTubeMusicSourceRepository
 import com.example.domain.model.DownloadQuality
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -711,5 +716,191 @@ class AuralisInnerTubeAndMigrationTest {
         )
         assertTrue(InnerTubeParser.parseSearchSuggestions("").isEmpty())
     }
+
+    @Test
+    fun `MIGRATION_3_4 creates recent_items and preserves existing v3 tables`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v3_v4_test_${System.nanoTime()}.db"
+        val factory = FrameworkSQLiteOpenHelperFactory()
+        val helper = factory.create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE `liked_tracks` (
+                                `trackId` TEXT NOT NULL PRIMARY KEY,
+                                `title` TEXT NOT NULL,
+                                `artist` TEXT NOT NULL,
+                                `album` TEXT NOT NULL,
+                                `artworkUrl` TEXT,
+                                `durationMs` INTEGER NOT NULL,
+                                `localUri` TEXT,
+                                `isAuralisDownload` INTEGER NOT NULL,
+                                `likedAtEpochMs` INTEGER NOT NULL
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `liked_tracks` VALUES (
+                                'vid_like_1', 'Nocturne', 'Luna', 'Night', NULL, 200000, NULL, 0, 1700000010000
+                            )
+                            """.trimIndent(),
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build(),
+        )
+
+        val db = helper.writableDatabase
+        AuralisDatabase.MIGRATION_3_4.migrate(db)
+
+        // Existing v3 table preserved
+        db.query("SELECT trackId, title FROM liked_tracks WHERE trackId = 'vid_like_1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("vid_like_1", cursor.getString(0))
+            assertEquals("Nocturne", cursor.getString(1))
+        }
+
+        // New v4 recent_items table accepts insert and query
+        db.execSQL(
+            """
+            INSERT INTO `recent_items` (
+                `itemId`, `itemType`, `title`, `artist`, `album`,
+                `artworkUrl`, `durationMs`, `contentUri`, `sourceType`, `viewedAtEpochMs`
+            ) VALUES (
+                'track:vid_1', 'TRACK', 'Midnight City', 'M83', 'Hurry Up',
+                'https://img/cover.jpg', 243000, '', 'ONLINE', 1700000099000
+            )
+            """.trimIndent(),
+        )
+        db.query("SELECT itemId, itemType, title, viewedAtEpochMs FROM recent_items").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("track:vid_1", cursor.getString(0))
+            assertEquals("TRACK", cursor.getString(1))
+            assertEquals("Midnight City", cursor.getString(2))
+            assertEquals(1700000099000L, cursor.getLong(3))
+        }
+
+        helper.close()
+        SQLiteDatabase.deleteDatabase(context.getDatabasePath(dbName))
+    }
+
+    @Test
+    fun `AuralisDao clearFailedAndCancelledQueueItems removes only FAILED and CANCELLED`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AuralisDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.auralisDao()
+            dao.insertQueueItems(
+                listOf(
+                    DownloadQueueEntity(0, "t_pending", "Pending", "A", "Alb", null, 128, "PENDING", 0, null, 1L),
+                    DownloadQueueEntity(0, "t_dl", "Downloading", "A", "Alb", null, 128, "DOWNLOADING", 50, null, 2L),
+                    DownloadQueueEntity(0, "t_done", "Completed", "A", "Alb", null, 128, "COMPLETED", 100, null, 3L),
+                    DownloadQueueEntity(0, "t_fail", "Failed", "A", "Alb", null, 128, "FAILED", 15, "Error", 4L),
+                    DownloadQueueEntity(0, "t_cancel", "Cancelled", "A", "Alb", null, 128, "CANCELLED", 0, null, 5L),
+                ),
+            )
+
+            dao.clearFailedAndCancelledQueueItems()
+
+            val remaining = dao.observeDownloadQueue().first()
+            assertEquals(
+                setOf("t_pending", "t_dl", "t_done"),
+                remaining.map { it.trackId }.toSet(),
+            )
+            assertTrue(remaining.none { it.status == "FAILED" || it.status == "CANCELLED" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `AuralisDao search history supports individual deletion and full clear`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AuralisDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.auralisDao()
+            dao.upsertSearchHistory(SearchHistoryEntity("daft punk", 1_000L))
+            dao.upsertSearchHistory(SearchHistoryEntity("m83", 2_000L))
+            dao.upsertSearchHistory(SearchHistoryEntity("the weeknd", 3_000L))
+
+            // Delete a single entry
+            dao.deleteSearchHistory("m83")
+            val afterSingleDelete = dao.observeSearchHistory().first()
+            assertEquals(listOf("the weeknd", "daft punk"), afterSingleDelete.map { it.query })
+
+            // Clear all entries
+            dao.clearSearchHistory()
+            val afterClearAll = dao.observeSearchHistory().first()
+            assertTrue(afterClearAll.isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `parseBrowseFeed extracts twoRow items with watchEndpoint inside thumbnailOverlay`() {
+        val json = """
+            {
+              "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                  "tabs": [{
+                    "tabRenderer": {
+                      "content": {
+                        "sectionListRenderer": {
+                          "contents": [{
+                            "musicCarouselShelfRenderer": {
+                              "contents": [{
+                                "musicTwoRowItemRenderer": {
+                                  "title": { "runs": [{ "text": "Overlay Hit" }] },
+                                  "subtitle": { "runs": [{ "text": "Canción" }, { "text": " • " }, { "text": "Synth Artist" }] },
+                                  "thumbnailOverlay": {
+                                    "musicItemThumbnailOverlayRenderer": {
+                                      "content": {
+                                        "musicPlayButtonRenderer": {
+                                          "playNavigationEndpoint": {
+                                            "watchEndpoint": { "videoId": "ovl_vid_999" }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "thumbnailRenderer": {
+                                    "musicThumbnailRenderer": {
+                                      "thumbnail": {
+                                        "thumbnails": [{ "url": "https://lh3.googleusercontent.com/ovl=w226-h226-l90-rj" }]
+                                      }
+                                    }
+                                  }
+                                }
+                              }]
+                            }
+                          }]
+                        }
+                      }
+                    }
+                  }]
+                }
+              }
+            }
+        """.trimIndent()
+
+        val tracks = InnerTubeParser.parseBrowseFeed(json)
+        assertEquals(1, tracks.size)
+        assertEquals("ovl_vid_999", tracks[0].remoteTrackId)
+        assertEquals("Overlay Hit", tracks[0].title)
+        assertEquals("Synth Artist", tracks[0].artist)
+        assertTrue(tracks[0].artworkUrl!!.contains("=w544-h544"))
+    }
 }
+
 

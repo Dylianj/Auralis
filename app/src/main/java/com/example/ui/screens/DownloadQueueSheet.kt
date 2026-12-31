@@ -103,12 +103,16 @@ fun DownloadQueueSheet(
     onCancelItem: (Long) -> Unit,
     onRetryItem: (Long) -> Unit,
     onClearCompleted: () -> Unit,
+    onClearFailedAndCancelled: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val hasCompleted = items.any { it.status == DownloadQueueState.COMPLETED }
+    val hasFailedOrCancelled = items.any {
+        it.status == DownloadQueueState.FAILED || it.status == DownloadQueueState.CANCELLED
+    }
 
     LaunchedEffect(Unit) {
         focusManager.clearFocus(force = true)
@@ -128,25 +132,36 @@ fun DownloadQueueSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.download_queue_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                if (hasCompleted) {
-                    AuralisSecondaryButton(
-                        text = stringResource(R.string.download_queue_clear_done),
-                        icon = Icons.Rounded.DeleteSweep,
-                        onClick = onClearCompleted,
-                        testTag = "queue_clear_completed_btn",
-                    )
+            Text(
+                text = stringResource(R.string.download_queue_title),
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+
+            if (hasFailedOrCancelled || hasCompleted) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (hasFailedOrCancelled) {
+                        AuralisSecondaryButton(
+                            text = stringResource(R.string.download_queue_clear_failed_cancelled),
+                            icon = Icons.Rounded.DeleteSweep,
+                            onClick = onClearFailedAndCancelled,
+                            testTag = "queue_clear_failed_cancelled_btn",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (hasCompleted) {
+                        AuralisSecondaryButton(
+                            text = stringResource(R.string.download_queue_clear_done),
+                            icon = Icons.Rounded.DeleteSweep,
+                            onClick = onClearCompleted,
+                            testTag = "queue_clear_completed_btn",
+                            modifier = if (hasFailedOrCancelled) Modifier.weight(1f) else Modifier,
+                        )
+                    }
                 }
             }
 

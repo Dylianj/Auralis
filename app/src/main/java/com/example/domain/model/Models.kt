@@ -58,6 +58,9 @@ enum class DownloadQueueState {
                 CANCELLED -> to == PENDING
             }
         }
+
+        fun filterRetainedAfterClearingFailedAndCancelled(items: List<DownloadQueueItem>): List<DownloadQueueItem> =
+            items.filterNot { it.status == FAILED || it.status == CANCELLED }
     }
 }
 
@@ -156,6 +159,53 @@ data class OnlineAlbumDetail(
     val album: OnlineAlbum,
     val tracks: List<Track>,
 )
+
+enum class RecentItemType {
+    TRACK,
+    ALBUM,
+}
+
+data class RecentMediaItem(
+    val itemId: String,
+    val itemType: RecentItemType,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val artworkUrl: String? = null,
+    val durationMs: Long = 0L,
+    val contentUri: String = "",
+    val sourceType: TrackSourceType = TrackSourceType.ONLINE,
+    val viewedAtEpochMs: Long = System.currentTimeMillis(),
+) {
+    fun toTrack(): Track {
+        val rawId = itemId.removePrefix("track_")
+        val isOnline = sourceType == TrackSourceType.ONLINE
+        val remoteId = when {
+            isOnline -> rawId.removePrefix("online_")
+            sourceType == TrackSourceType.APP_DOWNLOAD -> rawId.removePrefix("dl_")
+            else -> null
+        }
+        return Track(
+            id = rawId,
+            remoteTrackId = remoteId,
+            title = title,
+            artist = artist,
+            album = TrackValidators.normalizeAlbumName(album),
+            durationMs = durationMs,
+            artworkUrl = artworkUrl,
+            contentUri = contentUri,
+            sourceType = sourceType,
+            addedAtUtcMs = viewedAtEpochMs,
+        )
+    }
+
+    fun toOnlineAlbum(): OnlineAlbum = OnlineAlbum(
+        id = itemId.removePrefix("album_"),
+        title = title,
+        artist = artist,
+        artworkUrl = artworkUrl,
+    )
+}
 
 data class StreamInfo(
     val trackId: String,

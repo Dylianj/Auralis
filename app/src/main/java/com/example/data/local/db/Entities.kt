@@ -114,3 +114,18 @@ data class LikedTrackEntity(
     val isAuralisDownload: Boolean,
     val likedAtEpochMs: Long,
 )
+
+@Entity(tableName = "recent_items")
+data class RecentItemEntity(
+    @PrimaryKey val itemId: String,
+    val itemType: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val artworkUrl: String?,
+    val durationMs: Long,
+    val contentUri: String,
+    val sourceType: String,
+    val viewedAtEpochMs: Long,
+)
+

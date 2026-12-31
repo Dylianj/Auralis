@@ -9,6 +9,24 @@ sealed interface QueueNavAction {
 }
 
 /**
+ * Immutable queue state separating [originalQueue] from [activeQueue] (the visible and navigated order).
+ * Mirrors YouTube Music shuffle behavior:
+ * - Turning shuffle ON keeps the current song playing at index 0 and permutes the rest.
+ * - Next/Previous strictly traverse [activeQueue] indices without re-shuffling.
+ * - Turning shuffle OFF restores [originalQueue] at the exact index of the currently playing song.
+ */
+data class PlaybackQueueState(
+    val originalQueue: List<Track> = emptyList(),
+    val activeQueue: List<Track> = emptyList(),
+    val currentIndex: Int = -1,
+    val shuffleEnabled: Boolean = false,
+    val lastShuffledIds: List<String> = emptyList(),
+) {
+    val currentTrack: Track?
+        get() = activeQueue.getOrNull(currentIndex)
+}
+
+/**
  * Pure Kotlin queue navigation logic shared by PlaybackController and unit tests.
  */
 object PlaybackQueueNavigator {
@@ -28,6 +46,156 @@ object PlaybackQueueNavigator {
         val picked = sourceList[idx]
         val rest = sourceList.filterIndexed { i, _ -> i != idx }
         return listOf(picked) + rest
+    }
+
+    /**
+     * Builds initial [PlaybackQueueState] with [selected] at index 0.
+     * If [shuffleEnabled] is true, [activeQueue] pins [selected] at 0 and shuffles the remaining tracks.
+     */
+    fun startQueue(
+        selected: Track,
+        sourceList: List<Track>,
+        shuffleEnabled: Boolean,
+        random: kotlin.random.Random = kotlin.random.Random.Default,
+    ): PlaybackQueueState {
+        val original = buildQueueStartingWith(selected, sourceList)
+        if (!shuffleEnabled || original.size <= 1) {
+            return PlaybackQueueState(
+                originalQueue = original,
+                activeQueue = original,
+                currentIndex = 0,
+                shuffleEnabled = shuffleEnabled,
+                lastShuffledIds = emptyList(),
+            )
+        }
+        val first = original.first()
+        val remaining = original.drop(1).toMutableList()
+        remaining.shuffle(random)
+        val active = listOf(first) + remaining
+        return PlaybackQueueState(
+            originalQueue = original,
+            activeQueue = active,
+            currentIndex = 0,
+            shuffleEnabled = true,
+            lastShuffledIds = active.map { it.id },
+        )
+    }
+
+    /**
+     * Toggles shuffle without interrupting or changing the currently playing track:
+     * - OFF -> ON: pins currentTrack at index 0 of activeQueue and generates a fresh permutation
+     *   (guaranteed distinct from [state.lastShuffledIds] whenever queue size > 2).
+     * - ON -> OFF: restores activeQueue = originalQueue at the index of currentTrack.
+     */
+    fun toggleShuffle(
+        state: PlaybackQueueState,
+        random: kotlin.random.Random = kotlin.random.Random.Default,
+    ): PlaybackQueueState {
+        val nextEnabled = !state.shuffleEnabled
+        val current = state.currentTrack
+        if (current == null || state.originalQueue.isEmpty()) {
+            return state.copy(shuffleEnabled = nextEnabled)
+        }
+        if (nextEnabled) {
+            val remaining = state.originalQueue.filterNot { it.id == current.id }
+            if (remaining.isEmpty()) {
+                return state.copy(
+                    activeQueue = listOf(current),
+                    currentIndex = 0,
+                    shuffleEnabled = true,
+                    lastShuffledIds = listOf(current.id),
+                )
+            }
+            var shuffled = remaining.toMutableList().apply { shuffle(random) }.toList()
+            if (remaining.size >= 2 && state.lastShuffledIds.isNotEmpty()) {
+                var attempts = 0
+                while (attempts < 6 && (listOf(current.id) + shuffled.map { it.id }) == state.lastShuffledIds) {
+                    shuffled = remaining.toMutableList().apply { shuffle(random) }.toList()
+                    attempts++
+                }
+                if ((listOf(current.id) + shuffled.map { it.id }) == state.lastShuffledIds) {
+                    shuffled = shuffled.drop(1) + shuffled.first()
+                }
+            }
+            val newActive = listOf(current) + shuffled
+            return state.copy(
+                activeQueue = newActive,
+                currentIndex = 0,
+                shuffleEnabled = true,
+                lastShuffledIds = newActive.map { it.id },
+            )
+        } else {
+            val restoredIndex = state.originalQueue.indexOfFirst { it.id == current.id }
+                .takeIf { it >= 0 } ?: 0
+            return state.copy(
+                activeQueue = state.originalQueue,
+                currentIndex = restoredIndex,
+                shuffleEnabled = false,
+            )
+        }
+    }
+
+    /**
+     * Replaces a track (e.g., once its online stream URL is resolved) in both queues without disturbing order.
+     */
+    fun replaceTrack(state: PlaybackQueueState, updatedTrack: Track): PlaybackQueueState {
+        val updatedOriginal = state.originalQueue.map { if (it.id == updatedTrack.id) updatedTrack else it }
+        val updatedActive = state.activeQueue.map { if (it.id == updatedTrack.id) updatedTrack else it }
+        return state.copy(originalQueue = updatedOriginal, activeQueue = updatedActive)
+    }
+
+    /**
+     * Advances strictly along [PlaybackQueueState.activeQueue] indices without altering [activeQueue].
+     */
+    fun navigateNext(
+        state: PlaybackQueueState,
+        repeatMode: RepeatModeOption,
+        autoAdvance: Boolean,
+    ): QueueNavAction {
+        val size = state.activeQueue.size
+        if (size <= 0 || state.currentIndex !in 0 until size) return QueueNavAction.StopAtEnd
+        if (autoAdvance && repeatMode == RepeatModeOption.ONE) {
+            return QueueNavAction.RestartCurrent
+        }
+        return when {
+            state.currentIndex + 1 < size -> QueueNavAction.PlayIndex(state.currentIndex + 1)
+            repeatMode == RepeatModeOption.ALL -> QueueNavAction.PlayIndex(0)
+            else -> QueueNavAction.StopAtEnd
+        }
+    }
+
+    /**
+     * Steps backward strictly along [PlaybackQueueState.activeQueue] indices without altering [activeQueue].
+     */
+    fun navigatePrevious(
+        state: PlaybackQueueState,
+        positionMs: Long,
+        repeatMode: RepeatModeOption,
+    ): QueueNavAction {
+        val size = state.activeQueue.size
+        if (size <= 0 || state.currentIndex !in 0 until size) return QueueNavAction.RestartCurrent
+        if (positionMs > PREVIOUS_RESTART_THRESHOLD_MS) return QueueNavAction.RestartCurrent
+        return when {
+            state.currentIndex > 0 -> QueueNavAction.PlayIndex(state.currentIndex - 1)
+            repeatMode == RepeatModeOption.ALL -> QueueNavAction.PlayIndex(size - 1)
+            else -> QueueNavAction.RestartCurrent
+        }
+    }
+
+    /**
+     * Resolves the next index to prefetch from [PlaybackQueueState.activeQueue].
+     */
+    fun resolvePrefetchIndex(
+        state: PlaybackQueueState,
+        repeatMode: RepeatModeOption,
+    ): Int? {
+        val size = state.activeQueue.size
+        if (size <= 1 || state.currentIndex !in 0 until size) return null
+        return when {
+            state.currentIndex + 1 < size -> state.currentIndex + 1
+            repeatMode == RepeatModeOption.ALL -> 0
+            else -> null
+        }
     }
 
     /**

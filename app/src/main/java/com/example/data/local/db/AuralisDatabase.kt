@@ -8,7 +8,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
- * Offline-first Room database (v3).
+ * Offline-first Room database (v4).
  * Policy: NEVER use fallbackToDestructiveMigration(). Always increment [version]
  * and provide an explicit Migration (MIGRATION_X_Y) when altering schema.
  */
@@ -21,8 +21,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlaylistTrackCrossRef::class,
         LyricsCacheEntity::class,
         LikedTrackEntity::class,
+        RecentItemEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class AuralisDatabase : RoomDatabase() {
@@ -126,13 +127,39 @@ abstract class AuralisDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Explicit migration v3 -> v4:
+         * - Creates `recent_items` table for recent played/opened tracks and albums shown in search.
+         * - Preserves all v3 tables untouched.
+         */
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `recent_items` (
+                        `itemId` TEXT NOT NULL PRIMARY KEY,
+                        `itemType` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `artworkUrl` TEXT,
+                        `durationMs` INTEGER NOT NULL,
+                        `contentUri` TEXT NOT NULL,
+                        `sourceType` TEXT NOT NULL,
+                        `viewedAtEpochMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun create(context: Context): AuralisDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 AuralisDatabase::class.java,
                 DB_NAME,
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
         }
     }

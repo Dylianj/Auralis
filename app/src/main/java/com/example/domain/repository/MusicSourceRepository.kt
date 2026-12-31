@@ -7,8 +7,8 @@ import com.example.domain.model.StreamInfo
 import com.example.domain.model.Track
 
 interface MusicSourceRepository {
-    suspend fun getTrending(limit: Int = 25): Result<List<Track>>
-    suspend fun refreshFeed(limit: Int = 25): Result<List<Track>> = getTrending(limit)
+    suspend fun getTrending(limit: Int = 40): Result<List<Track>>
+    suspend fun refreshFeed(limit: Int = 40): Result<List<Track>> = getTrending(limit)
     suspend fun search(query: String, limit: Int = 30): Result<List<Track>>
     suspend fun getStreamInfo(
         trackId: String,

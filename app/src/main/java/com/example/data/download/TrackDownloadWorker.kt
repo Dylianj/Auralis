@@ -376,6 +376,10 @@ class TrackDownloadScheduler(
         dao.clearCompletedQueueItems()
     }
 
+    suspend fun clearFailedAndCancelled() {
+        dao.clearFailedAndCancelledQueueItems()
+    }
+
     private fun kickQueueProcessor() {
         val request = OneTimeWorkRequestBuilder<TrackDownloadWorker>()
             .setConstraints(

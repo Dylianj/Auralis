@@ -20,6 +20,8 @@ import com.example.domain.model.DownloadStatus
 import com.example.domain.model.OfflineFilter
 import com.example.domain.model.OnlineAlbum
 import com.example.domain.model.PlaylistSummary
+import com.example.domain.model.RecentItemType
+import com.example.domain.model.RecentMediaItem
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
 import com.example.domain.model.TrackValidators
@@ -49,6 +51,7 @@ enum class AuralisTab {
 data class OnlineUiState(
     val query: String = "",
     val activeSearchQuery: String = "",
+    val isSearchFocused: Boolean = false,
     val trendingTracks: List<Track> = emptyList(),
     val searchResults: List<Track> = emptyList(),
     val searchAlbums: List<OnlineAlbum> = emptyList(),
@@ -59,6 +62,7 @@ data class OnlineUiState(
     val isSelectionMode: Boolean = false,
     val selectedTrackIds: Set<String> = emptySet(),
     val searchHistory: List<String> = emptyList(),
+    val recentItems: List<RecentMediaItem> = emptyList(),
     val searchSuggestions: List<String> = emptyList(),
     val isLoadingTrending: Boolean = false,
     val isRefreshingFeed: Boolean = false,
@@ -156,15 +160,21 @@ class AuralisViewModel(
         )
 
     private val _onlineRaw = MutableStateFlow(OnlineUiState())
+    private val searchHistoryAndRecentsFlow = combine(
+        container.libraryRepository.observeSearchHistory(),
+        container.libraryRepository.observeRecentItems(),
+    ) { history, recents -> history to recents }
+
     val onlineState: StateFlow<OnlineUiState> = combine(
         _onlineRaw,
-        container.libraryRepository.observeSearchHistory(),
+        searchHistoryAndRecentsFlow,
         container.downloadScheduler.observeDownloadStatuses(),
         container.libraryRepository.observeDownloadedRemoteIds(),
         preferences,
-    ) { raw, history, statuses, downloadedIds, prefs ->
+    ) { raw, (history, recents), statuses, downloadedIds, prefs ->
         raw.copy(
             searchHistory = history,
+            recentItems = recents,
             downloadStatuses = statuses,
             downloadedRemoteIds = downloadedIds,
             hasYouTubeSession = prefs.hasYouTubeSession,
@@ -182,6 +192,8 @@ class AuralisViewModel(
     private var searchJob: Job? = null
     private var suggestionsJob: Job? = null
     private var albumJob: Job? = null
+    private var feedLoadJob: Job? = null
+    private var updateCheckJob: Job? = null
 
     val likedTrackIds: StateFlow<Set<String>> = container.libraryRepository.observeLikedTrackIds()
         .stateIn(
@@ -242,8 +254,10 @@ class AuralisViewModel(
         container.playbackController.connect()
         viewModelScope.launch {
             container.preferencesRepository.removeLegacySourcePreference()
+            // Wait for real persisted session state from DataStore before loading the initial feed
+            container.preferencesRepository.preferencesFlow.first()
+            loadInitialFeed()
         }
-        loadTrending()
         refreshAudioPermissionAndScan()
         observeCompletedDownloadsForRescan()
         observePlaybackNotices()
@@ -297,23 +311,51 @@ class AuralisViewModel(
     }
 
     // Online Actions
+    fun openFocusedSearch() {
+        _onlineRaw.update { it.copy(isSearchFocused = true) }
+        val current = _onlineRaw.value.query.trim()
+        if (current.isNotEmpty()) {
+            triggerLiveSuggestions(current)
+        }
+    }
+
+    fun closeFocusedSearch() {
+        suggestionsJob?.cancel()
+        _onlineRaw.update { it.copy(isSearchFocused = false, searchSuggestions = emptyList()) }
+    }
+
+    fun clearSearchInputOnly() {
+        suggestionsJob?.cancel()
+        _onlineRaw.update { it.copy(query = "", searchSuggestions = emptyList()) }
+    }
+
+    fun fillSearchQuery(prefill: String) {
+        val clean = prefill.trim()
+        _onlineRaw.update { it.copy(query = clean, isSearchFocused = true) }
+        triggerLiveSuggestions(clean)
+    }
+
     fun onSearchQueryChange(newQuery: String) {
         _onlineRaw.update {
             it.copy(
                 query = newQuery,
-                activeSearchQuery = if (newQuery.isBlank()) "" else it.activeSearchQuery,
-                searchResults = if (newQuery.isBlank()) emptyList() else it.searchResults,
-                searchAlbums = if (newQuery.isBlank()) emptyList() else it.searchAlbums,
+                activeSearchQuery = if (newQuery.isBlank() && !it.isSearchFocused) "" else it.activeSearchQuery,
+                searchResults = if (newQuery.isBlank() && !it.isSearchFocused) emptyList() else it.searchResults,
+                searchAlbums = if (newQuery.isBlank() && !it.isSearchFocused) emptyList() else it.searchAlbums,
                 searchSuggestions = if (newQuery.isBlank()) emptyList() else it.searchSuggestions,
                 errorMessage = if (newQuery.isBlank()) null else it.errorMessage,
-                selectedAlbum = if (newQuery.isBlank()) null else it.selectedAlbum,
-                selectedAlbumTracks = if (newQuery.isBlank()) emptyList() else it.selectedAlbumTracks,
+                selectedAlbum = if (newQuery.isBlank() && !it.isSearchFocused) null else it.selectedAlbum,
+                selectedAlbumTracks = if (newQuery.isBlank() && !it.isSearchFocused) emptyList() else it.selectedAlbumTracks,
                 isSelectionMode = if (newQuery.isBlank()) false else it.isSelectionMode,
                 selectedTrackIds = if (newQuery.isBlank()) emptySet() else it.selectedTrackIds,
             )
         }
+        triggerLiveSuggestions(newQuery)
+    }
+
+    private fun triggerLiveSuggestions(rawQuery: String) {
         suggestionsJob?.cancel()
-        val clean = newQuery.trim()
+        val clean = rawQuery.trim()
         if (clean.isEmpty()) return
         suggestionsJob = viewModelScope.launch {
             delay(300L)
@@ -350,6 +392,7 @@ class AuralisViewModel(
                 it.copy(
                     query = clean,
                     activeSearchQuery = clean,
+                    isSearchFocused = false,
                     searchSuggestions = emptyList(),
                     selectedAlbum = null,
                     selectedAlbumTracks = emptyList(),
@@ -398,6 +441,7 @@ class AuralisViewModel(
             it.copy(
                 query = "",
                 activeSearchQuery = "",
+                isSearchFocused = false,
                 searchResults = emptyList(),
                 searchAlbums = emptyList(),
                 searchSuggestions = emptyList(),
@@ -412,10 +456,22 @@ class AuralisViewModel(
         }
     }
 
+    fun openRecentMediaItem(item: RecentMediaItem) {
+        closeFocusedSearch()
+        when (item.itemType) {
+            RecentItemType.ALBUM -> openOnlineAlbum(item.toOnlineAlbum())
+            RecentItemType.TRACK -> {
+                val track = item.toTrack()
+                playTrack(track, listOf(track))
+            }
+        }
+    }
+
     fun openOnlineAlbum(album: OnlineAlbum) {
         albumJob?.cancel()
         _onlineRaw.update {
             it.copy(
+                isSearchFocused = false,
                 selectedAlbum = album,
                 selectedAlbumTracks = emptyList(),
                 isLoadingAlbum = true,
@@ -424,11 +480,15 @@ class AuralisViewModel(
                 selectedTrackIds = emptySet(),
             )
         }
+        viewModelScope.launch {
+            container.libraryRepository.recordRecentAlbum(album)
+        }
         albumJob = viewModelScope.launch {
             try {
                 val result = container.musicSourceRepository.getAlbumTracks(album.id)
                 result.fold(
                     onSuccess = { detail ->
+                        container.libraryRepository.recordRecentAlbum(detail.album)
                         _onlineRaw.update {
                             it.copy(
                                 selectedAlbum = detail.album,
@@ -467,8 +527,11 @@ class AuralisViewModel(
         }
     }
 
+    fun loadInitialFeed() = loadTrending()
+
     fun loadTrending() {
-        viewModelScope.launch {
+        feedLoadJob?.cancel()
+        feedLoadJob = viewModelScope.launch {
             _onlineRaw.update { it.copy(isLoadingTrending = true, errorMessage = null) }
             try {
                 val result = container.musicSourceRepository.getTrending()
@@ -633,6 +696,10 @@ class AuralisViewModel(
         viewModelScope.launch { container.downloadScheduler.clearCompleted() }
     }
 
+    fun clearFailedAndCancelledQueue() {
+        viewModelScope.launch { container.downloadScheduler.clearFailedAndCancelled() }
+    }
+
     // Offline Actions
     fun requiredAudioPermission(): String = container.libraryRepository.requiredAudioPermission()
 
@@ -787,6 +854,9 @@ class AuralisViewModel(
     // Playback Actions
     fun playTrack(track: Track, queue: List<Track>) {
         container.playbackController.playTrack(track, queue)
+        viewModelScope.launch {
+            container.libraryRepository.recordRecentTrack(track)
+        }
     }
 
     fun jumpToQueueIndex(index: Int) {
@@ -858,16 +928,28 @@ class AuralisViewModel(
 
     // Updates (GitHub Releases)
     fun checkForUpdates(manual: Boolean) {
-        viewModelScope.launch {
+        if (manual) {
+            updateCheckJob?.cancel()
+        } else if (updateCheckJob?.isActive == true) {
+            return
+        }
+        updateCheckJob = viewModelScope.launch {
             if (manual) {
                 _manualUpdateCheckState.value = ManualUpdateCheckState.Checking
             }
             try {
-                val result = container.updateRepository.fetchLatestRelease()
+                // Always read persisted preferences (7-day snooze) before deciding to show dialog
+                val prefs = container.preferencesRepository.preferencesFlow.first()
+                var result = container.updateRepository.fetchLatestRelease()
+                if (!manual && result.isFailure) {
+                    delay(1_500L)
+                    result = container.updateRepository.fetchLatestRelease()
+                }
                 result.fold(
                     onSuccess = { release ->
                         val currentVersion = BuildConfig.VERSION_NAME
-                        val isNewer = VersionComparator.isNewer(currentVersion, release.versionName)
+                        val remoteTagOrVersion = release.tagName.ifBlank { release.versionName }
+                        val isNewer = VersionComparator.isNewer(currentVersion, remoteTagOrVersion)
                         if (manual) {
                             if (isNewer) {
                                 _manualUpdateCheckState.value = ManualUpdateCheckState.Idle
@@ -879,19 +961,18 @@ class AuralisViewModel(
                         } else {
                             if (!isNewer) return@fold
                             if (sessionDismissedVersion != null &&
-                                !VersionComparator.isNewer(sessionDismissedVersion!!, release.versionName)
+                                !VersionComparator.isNewer(sessionDismissedVersion!!, remoteTagOrVersion)
                             ) {
                                 return@fold
                             }
-                            val prefs = container.preferencesRepository.preferencesFlow.first()
                             val show = shouldShowUpdatePrompt(
                                 currentVersion = currentVersion,
-                                latestVersion = release.versionName,
+                                latestVersion = remoteTagOrVersion,
                                 snoozedVersion = prefs.snoozedUpdateVersion,
                                 snoozedUntilEpochMs = prefs.snoozedUntilEpochMs,
                                 nowEpochMs = System.currentTimeMillis(),
                             )
-                            if (show) {
+                            if (show && _updateDialogState.value is UpdateDialogState.Hidden) {
                                 _updateDialogState.value = UpdateDialogState.Available(release)
                             }
                         }

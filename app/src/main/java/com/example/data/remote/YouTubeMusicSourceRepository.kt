@@ -103,74 +103,130 @@ class YouTubeMusicSourceRepository(
         useRefreshRotation: Boolean,
     ): Result<List<Track>> = withContext(Dispatchers.IO) {
         try {
-            val cookies = preferencesRepository.getDecryptedYouTubeCookies()
-            val hasSession = !cookies.isNullOrBlank()
+            val rawCookies = preferencesRepository.getDecryptedYouTubeCookies()
+            val cookies = rawCookies?.takeIf { it.isNotBlank() }
+            val hasSession = cookies != null
+            val visitorData = ensureFreshVisitorData()
             val continuation = if (useRefreshRotation) nextFeedContinuation else null
 
-            var responseJson: String? = null
-            var tracks: List<Track> = emptyList()
+            var lastResponseJson: String? = null
+            val collectedTracks = mutableListOf<Track>()
+            val seenKeys = mutableSetOf<String>()
 
-            if (!continuation.isNullOrBlank()) {
-                val contBody = buildWebRemixBody().apply {
-                    put("continuation", continuation)
+            fun appendUnique(items: List<Track>) {
+                for (track in items) {
+                    val key = track.remoteTrackId ?: track.id
+                    if (seenKeys.add(key)) {
+                        collectedTracks += track
+                    }
                 }
-                val encoded = URLEncoder.encode(continuation, StandardCharsets.UTF_8.name())
+            }
+
+            suspend fun fetchContinuationPage(token: String): String? {
+                val contBody = buildWebRemixBody(cachedVisitorData ?: visitorData).apply {
+                    put("continuation", token)
+                }
+                val encoded = URLEncoder.encode(token, StandardCharsets.UTF_8.name())
                 val contJson = runCatching {
                     executeInnerTubePost(
                         endpoint = "browse",
                         querySuffix = "ctoken=$encoded&continuation=$encoded&type=next&prettyPrint=false",
                         bodyJson = contBody,
-                        headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                        headers = buildWebRemixHeaders(cookies, cachedVisitorData ?: visitorData),
                     )
                 }.getOrNull()
                 if (!contJson.isNullOrBlank()) {
                     InnerTubeParser.extractVisitorData(contJson)?.let { cachedVisitorData = it }
                     val contTracks = InnerTubeParser.parseBrowseFeed(contJson)
                     if (contTracks.isNotEmpty()) {
-                        responseJson = contJson
-                        tracks = contTracks
+                        appendUnique(contTracks)
+                    }
+                    return contJson
+                }
+                return null
+            }
+
+            if (!continuation.isNullOrBlank()) {
+                val contJson = fetchContinuationPage(continuation)
+                if (!contJson.isNullOrBlank() && collectedTracks.isNotEmpty()) {
+                    lastResponseJson = contJson
+                }
+            }
+
+            if (collectedTracks.isEmpty()) {
+                val primaryBrowseId = when {
+                    hasSession -> "FEmusic_home"
+                    useRefreshRotation && (feedRefreshCount % 2 == 1) -> "FEmusic_home"
+                    else -> "FEmusic_explore"
+                }
+                val bodyJson = buildWebRemixBody(cachedVisitorData ?: visitorData).apply {
+                    put("browseId", primaryBrowseId)
+                }
+                val primaryJson = executeInnerTubePost(
+                    endpoint = "browse",
+                    querySuffix = "prettyPrint=false",
+                    bodyJson = bodyJson,
+                    headers = buildWebRemixHeaders(cookies, cachedVisitorData ?: visitorData),
+                )
+                InnerTubeParser.extractVisitorData(primaryJson)?.let { cachedVisitorData = it }
+                lastResponseJson = primaryJson
+                appendUnique(InnerTubeParser.parseBrowseFeed(primaryJson))
+
+                // If the initial page returned fewer than 15 tracks and provides a continuation token,
+                // automatically fetch 1 extra page before emitting so the first open feels complete.
+                if (collectedTracks.size < MIN_INITIAL_FEED_TRACKS) {
+                    val pageTwoToken = InnerTubeParser.extractContinuationToken(primaryJson)
+                    if (!pageTwoToken.isNullOrBlank()) {
+                        val pageTwoJson = fetchContinuationPage(pageTwoToken)
+                        if (!pageTwoJson.isNullOrBlank()) {
+                            lastResponseJson = pageTwoJson
+                        }
+                    }
+                }
+
+                // Supplement public guest feed from secondary public endpoints when still short
+                if (collectedTracks.size < MIN_INITIAL_FEED_TRACKS) {
+                    val fallbacks = if (hasSession) {
+                        listOf("FEmusic_explore", "FEmusic_charts")
+                    } else {
+                        listOf("FEmusic_home", "FEmusic_explore", "FEmusic_charts")
+                            .filter { it != primaryBrowseId }
+                    }
+                    for (fallbackBrowseId in fallbacks) {
+                        if (collectedTracks.size >= MIN_INITIAL_FEED_TRACKS) break
+                        val fbBody = buildWebRemixBody(cachedVisitorData ?: visitorData).apply {
+                            put("browseId", fallbackBrowseId)
+                        }
+                        val fbJson = runCatching {
+                            executeInnerTubePost(
+                                endpoint = "browse",
+                                querySuffix = "prettyPrint=false",
+                                bodyJson = fbBody,
+                                headers = buildWebRemixHeaders(
+                                    cookies = if (hasSession) cookies else null,
+                                    visitorData = cachedVisitorData ?: visitorData,
+                                ),
+                            )
+                        }.getOrNull()
+                        if (!fbJson.isNullOrBlank()) {
+                            InnerTubeParser.extractVisitorData(fbJson)?.let { cachedVisitorData = it }
+                            val fbTracks = InnerTubeParser.parseBrowseFeed(fbJson)
+                            if (fbTracks.isNotEmpty()) {
+                                appendUnique(fbTracks)
+                                lastResponseJson = fbJson
+                            }
+                        }
                     }
                 }
             }
 
-            if (tracks.isEmpty()) {
-                val browseId = when {
-                    hasSession -> "FEmusic_home"
-                    useRefreshRotation && (feedRefreshCount % 2 == 1) -> "FEmusic_charts"
-                    else -> "FEmusic_explore"
-                }
-                val bodyJson = buildWebRemixBody().apply { put("browseId", browseId) }
-                val json = executeInnerTubePost(
-                    endpoint = "browse",
-                    querySuffix = "prettyPrint=false",
-                    bodyJson = bodyJson,
-                    headers = buildWebRemixHeaders(cookies, cachedVisitorData),
-                )
-                InnerTubeParser.extractVisitorData(json)?.let { cachedVisitorData = it }
-                responseJson = json
-                tracks = InnerTubeParser.parseBrowseFeed(json)
-
-                if (tracks.isEmpty() && browseId != "FEmusic_charts") {
-                    val chartsBody = buildWebRemixBody().apply { put("browseId", "FEmusic_charts") }
-                    val chartsJson = executeInnerTubePost(
-                        endpoint = "browse",
-                        querySuffix = "prettyPrint=false",
-                        bodyJson = chartsBody,
-                        headers = buildWebRemixHeaders(cookies, cachedVisitorData),
-                    )
-                    InnerTubeParser.extractVisitorData(chartsJson)?.let { cachedVisitorData = it }
-                    responseJson = chartsJson
-                    tracks = InnerTubeParser.parseBrowseFeed(chartsJson)
-                }
-            }
-
-            nextFeedContinuation = responseJson?.let { InnerTubeParser.extractContinuationToken(it) }
+            nextFeedContinuation = lastResponseJson?.let { InnerTubeParser.extractContinuationToken(it) }
 
             val finalTracks = if (useRefreshRotation) {
                 feedRefreshCount++
-                InnerTubeParser.rotateFeedTracks(tracks, seenFeedTrackIds, feedRefreshCount)
+                InnerTubeParser.rotateFeedTracks(collectedTracks, seenFeedTrackIds, feedRefreshCount)
             } else {
-                tracks
+                collectedTracks
             }.take(limit)
 
             seenFeedTrackIds.addAll(finalTracks.mapNotNull { it.remoteTrackId ?: it.id })
@@ -188,8 +244,9 @@ class YouTubeMusicSourceRepository(
         val clean = query.trim()
         if (clean.isEmpty()) return@withContext Result.success(emptyList())
         try {
-            val cookies = preferencesRepository.getDecryptedYouTubeCookies()
-            val bodyJson = buildWebRemixBody().apply {
+            val cookies = preferencesRepository.getDecryptedYouTubeCookies()?.takeIf { it.isNotBlank() }
+            val visitorData = ensureFreshVisitorData()
+            val bodyJson = buildWebRemixBody(visitorData).apply {
                 put("query", clean)
                 put("params", SEARCH_PARAMS_SONGS)
             }
@@ -197,19 +254,19 @@ class YouTubeMusicSourceRepository(
                 endpoint = "search",
                 querySuffix = "prettyPrint=false",
                 bodyJson = bodyJson,
-                headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                headers = buildWebRemixHeaders(cookies, visitorData),
             )
             InnerTubeParser.extractVisitorData(json)?.let { cachedVisitorData = it }
             val parsed = InnerTubeParser.parseSearchTracks(json)
             val tracks = if (parsed.isNotEmpty()) {
                 parsed
             } else {
-                val generalBody = buildWebRemixBody().apply { put("query", clean) }
+                val generalBody = buildWebRemixBody(cachedVisitorData ?: visitorData).apply { put("query", clean) }
                 val generalJson = executeInnerTubePost(
                     endpoint = "search",
                     querySuffix = "prettyPrint=false",
                     bodyJson = generalBody,
-                    headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                    headers = buildWebRemixHeaders(cookies, cachedVisitorData ?: visitorData),
                 )
                 InnerTubeParser.extractVisitorData(generalJson)?.let { cachedVisitorData = it }
                 InnerTubeParser.parseSearchTracks(generalJson)
@@ -228,8 +285,9 @@ class YouTubeMusicSourceRepository(
         val clean = query.trim()
         if (clean.isEmpty()) return@withContext Result.success(emptyList())
         try {
-            val cookies = preferencesRepository.getDecryptedYouTubeCookies()
-            val bodyJson = buildWebRemixBody().apply {
+            val cookies = preferencesRepository.getDecryptedYouTubeCookies()?.takeIf { it.isNotBlank() }
+            val visitorData = ensureFreshVisitorData()
+            val bodyJson = buildWebRemixBody(visitorData).apply {
                 put("query", clean)
                 put("params", SEARCH_PARAMS_ALBUMS)
             }
@@ -237,7 +295,7 @@ class YouTubeMusicSourceRepository(
                 endpoint = "search",
                 querySuffix = "prettyPrint=false",
                 bodyJson = bodyJson,
-                headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                headers = buildWebRemixHeaders(cookies, visitorData),
             )
             InnerTubeParser.extractVisitorData(json)?.let { cachedVisitorData = it }
             val albums = InnerTubeParser.parseSearchAlbums(json)
@@ -256,13 +314,14 @@ class YouTubeMusicSourceRepository(
             val clean = query.trim()
             if (clean.isEmpty()) return@withContext Result.success(emptyList())
             try {
-                val cookies = preferencesRepository.getDecryptedYouTubeCookies()
-                val bodyJson = buildWebRemixBody().apply { put("input", clean) }
+                val cookies = preferencesRepository.getDecryptedYouTubeCookies()?.takeIf { it.isNotBlank() }
+                val visitorData = ensureFreshVisitorData()
+                val bodyJson = buildWebRemixBody(visitorData).apply { put("input", clean) }
                 val json = executeInnerTubePost(
                     endpoint = "music/get_search_suggestions",
                     querySuffix = "prettyPrint=false",
                     bodyJson = bodyJson,
-                    headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                    headers = buildWebRemixHeaders(cookies, visitorData),
                 )
                 InnerTubeParser.extractVisitorData(json)?.let { cachedVisitorData = it }
                 Result.success(InnerTubeParser.parseSearchSuggestions(json, limit = limit))
@@ -281,13 +340,14 @@ class YouTubeMusicSourceRepository(
             return@withContext Result.failure(IllegalArgumentException("Identificador de álbum inválido."))
         }
         try {
-            val cookies = preferencesRepository.getDecryptedYouTubeCookies()
-            val bodyJson = buildWebRemixBody().apply { put("browseId", cleanId) }
+            val cookies = preferencesRepository.getDecryptedYouTubeCookies()?.takeIf { it.isNotBlank() }
+            val visitorData = ensureFreshVisitorData()
+            val bodyJson = buildWebRemixBody(visitorData).apply { put("browseId", cleanId) }
             val json = executeInnerTubePost(
                 endpoint = "browse",
                 querySuffix = "prettyPrint=false",
                 bodyJson = bodyJson,
-                headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                headers = buildWebRemixHeaders(cookies, visitorData),
             )
             InnerTubeParser.extractVisitorData(json)?.let { cachedVisitorData = it }
             val detail = InnerTubeParser.parseAlbumDetail(json, fallbackAlbumId = cleanId)
@@ -764,18 +824,19 @@ class YouTubeMusicSourceRepository(
         return headers
     }
 
-    private fun buildWebRemixBody(): JSONObject {
+    private fun buildWebRemixBody(visitorData: String? = null): JSONObject {
         val locale = Locale.getDefault()
+        val client = JSONObject()
+            .put("clientName", "WEB_REMIX")
+            .put("clientVersion", WEB_REMIX_VERSION)
+            .put("hl", locale.language.ifBlank { "es" })
+            .put("gl", locale.country.ifBlank { "US" })
+        if (!visitorData.isNullOrBlank()) {
+            client.put("visitorData", visitorData)
+        }
         return JSONObject().put(
             "context",
-            JSONObject().put(
-                "client",
-                JSONObject()
-                    .put("clientName", "WEB_REMIX")
-                    .put("clientVersion", WEB_REMIX_VERSION)
-                    .put("hl", locale.language.ifBlank { "es" })
-                    .put("gl", locale.country.ifBlank { "US" }),
-            ),
+            JSONObject().put("client", client),
         )
     }
 
@@ -808,6 +869,7 @@ class YouTubeMusicSourceRepository(
             "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14; en_US; Pixel 8 Build/AP2A.240905.003; Cronet/129.0.6668.50) gzip"
 
         const val DEFAULT_SIGNATURE_TIMESTAMP = 20073
+        private const val MIN_INITIAL_FEED_TRACKS = 15
         private const val STREAM_CACHE_TTL_MS = 45L * 60L * 1000L
         private const val CPN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

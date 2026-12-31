@@ -717,5 +717,112 @@ class AuralisCoreLogicTest {
         assertEquals(TrackSourceType.APP_DOWNLOAD, res3[0].sourceType)
         assertEquals(roomArt, res3[0].artworkUrl)
     }
+
+    @Test
+    fun `youtube music style shuffle preserves active track navigates activeQueue restores original and reshuffles freshly`() {
+        val tracks = (1..6).map { i ->
+            Track(
+                id = "t$i",
+                title = "Song $i",
+                artist = "Artist $i",
+                durationMs = 180_000L,
+                contentUri = "",
+                sourceType = TrackSourceType.ONLINE,
+            )
+        }
+        // Start queue with t3 selected -> originalQueue = [t3, t1, t2, t4, t5, t6]
+        val initial = PlaybackQueueNavigator.startQueue(
+            selected = tracks[2],
+            sourceList = tracks,
+            shuffleEnabled = false,
+        )
+        assertEquals(listOf("t3", "t1", "t2", "t4", "t5", "t6"), initial.originalQueue.map { it.id })
+        assertEquals(initial.originalQueue, initial.activeQueue)
+        assertEquals(0, initial.currentIndex)
+
+        // Advance linearly to index 2 ("t2")
+        val atTwo = initial.copy(currentIndex = 2)
+        assertEquals("t2", atTwo.currentTrack?.id)
+
+        // OFF -> ON: current track ("t2") stays active at index 0; rest are permuted
+        val shuffledFirst = PlaybackQueueNavigator.toggleShuffle(
+            state = atTwo,
+            random = kotlin.random.Random(seed = 101),
+        )
+        assertTrue(shuffledFirst.shuffleEnabled)
+        assertEquals(0, shuffledFirst.currentIndex)
+        assertEquals("t2", shuffledFirst.currentTrack?.id)
+        assertEquals(atTwo.originalQueue, shuffledFirst.originalQueue)
+        assertEquals(atTwo.originalQueue.map { it.id }.toSet(), shuffledFirst.activeQueue.map { it.id }.toSet())
+
+        val frozenOrder = shuffledFirst.activeQueue.map { it.id }
+
+        // Next and Previous strictly traverse activeQueue without modifying it
+        val next1 = PlaybackQueueNavigator.navigateNext(shuffledFirst, RepeatModeOption.OFF, autoAdvance = false)
+        assertEquals(QueueNavAction.PlayIndex(1), next1)
+        val afterNext1 = shuffledFirst.copy(currentIndex = 1)
+        assertEquals(frozenOrder, afterNext1.activeQueue.map { it.id })
+
+        val next2 = PlaybackQueueNavigator.navigateNext(afterNext1, RepeatModeOption.OFF, autoAdvance = false)
+        assertEquals(QueueNavAction.PlayIndex(2), next2)
+        val afterNext2 = afterNext1.copy(currentIndex = 2)
+        assertEquals(frozenOrder, afterNext2.activeQueue.map { it.id })
+
+        val back1 = PlaybackQueueNavigator.navigatePrevious(afterNext2, positionMs = 500L, RepeatModeOption.OFF)
+        assertEquals(QueueNavAction.PlayIndex(1), back1)
+        val back0 = PlaybackQueueNavigator.navigatePrevious(afterNext1, positionMs = 500L, RepeatModeOption.OFF)
+        assertEquals(QueueNavAction.PlayIndex(0), back0)
+
+        // Prefetch uses activeQueue order
+        assertEquals(1, PlaybackQueueNavigator.resolvePrefetchIndex(shuffledFirst, RepeatModeOption.OFF))
+
+        // ON -> OFF while on activeQueue[2]: restores originalQueue at that track's exact index
+        val playingTrackId = afterNext2.currentTrack!!.id
+        val restored = PlaybackQueueNavigator.toggleShuffle(afterNext2)
+        assertFalse(restored.shuffleEnabled)
+        assertEquals(initial.originalQueue, restored.activeQueue)
+        assertEquals(playingTrackId, restored.currentTrack?.id)
+        assertEquals(
+            initial.originalQueue.indexOfFirst { it.id == playingTrackId },
+            restored.currentIndex,
+        )
+
+        // OFF -> ON again from index 0 ("t2"): generates a distinct fresh permutation without changing playing track
+        val restoredAtT2 = restored.copy(currentIndex = initial.originalQueue.indexOfFirst { it.id == "t2" })
+        val shuffledSecond = PlaybackQueueNavigator.toggleShuffle(
+            state = restoredAtT2,
+            random = kotlin.random.Random(seed = 101), // even with same seed, must differ from lastShuffledIds
+        )
+        assertTrue(shuffledSecond.shuffleEnabled)
+        assertEquals(0, shuffledSecond.currentIndex)
+        assertEquals("t2", shuffledSecond.currentTrack?.id)
+        assertEquals(frozenOrder.toSet(), shuffledSecond.activeQueue.map { it.id }.toSet())
+        assertFalse(
+            "Expected fresh distinct permutation on re-enabling shuffle",
+            shuffledSecond.activeQueue.map { it.id } == frozenOrder,
+        )
+    }
+
+    @Test
+    fun `selective download queue cleanup removes only failed and cancelled items`() {
+        val items = listOf(
+            DownloadQueueItem(1, "v1", "Pending", "A", "Alb", null, 128, DownloadQueueState.PENDING, 0, null, 1L),
+            DownloadQueueItem(2, "v2", "Downloading", "A", "Alb", null, 128, DownloadQueueState.DOWNLOADING, 45, null, 2L),
+            DownloadQueueItem(3, "v3", "Completed", "A", "Alb", null, 128, DownloadQueueState.COMPLETED, 100, null, 3L),
+            DownloadQueueItem(4, "v4", "Failed", "A", "Alb", null, 128, DownloadQueueState.FAILED, 10, "Net err", 4L),
+            DownloadQueueItem(5, "v5", "Cancelled", "A", "Alb", null, 128, DownloadQueueState.CANCELLED, 0, null, 5L),
+        )
+        val retained = DownloadQueueState.filterRetainedAfterClearingFailedAndCancelled(items)
+        assertEquals(listOf("v1", "v2", "v3"), retained.map { it.trackId })
+        assertTrue(retained.none { it.status == DownloadQueueState.FAILED || it.status == DownloadQueueState.CANCELLED })
+    }
+
+    @Test
+    fun `VersionComparator compares BuildConfig versionName against v-prefixed GitHub tag`() {
+        assertTrue(VersionComparator.isNewer("1.1.5", "v1.1.6"))
+        assertFalse(VersionComparator.isNewer("1.1.6", "v1.1.6"))
+        assertFalse(VersionComparator.isNewer("1.1.7", "v1.1.6"))
+    }
 }
+
 

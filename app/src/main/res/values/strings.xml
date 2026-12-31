@@ -8,7 +8,9 @@
     <string name="search_placeholder">Buscar canciones, artistas o álbumes</string>
     <string name="search_clear">Limpiar búsqueda</string>
     <string name="recent_searches">Búsquedas recientes</string>
-    <string name="clear_history">Borrar</string>
+    <string name="clear_history">Borrar todo</string>
+    <string name="cd_fill_search">Completar búsqueda</string>
+    <string name="cd_delete_search_item">Eliminar búsqueda</string>
     <string name="trending_title">Tendencias ahora</string>
     <string name="personal_feed_title">Recomendado para ti</string>
     <string name="search_results_title">Resultados</string>
@@ -27,6 +29,7 @@
     <string name="download_queue_title">Cola de descargas</string>
     <string name="download_queue_empty">No hay descargas en la cola.</string>
     <string name="download_queue_clear_done">Limpiar completadas</string>
+    <string name="download_queue_clear_failed_cancelled">Limpiar fallidas y canceladas</string>
     <string name="queue_state_pending">En espera</string>
     <string name="queue_state_downloading">Descargando %1$d%%</string>
     <string name="queue_state_completed">Completada</string>

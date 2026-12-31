@@ -5,10 +5,14 @@ import com.example.data.local.db.DownloadedTrackEntity
 import com.example.data.local.db.LikedTrackEntity
 import com.example.data.local.db.PlaylistEntity
 import com.example.data.local.db.PlaylistTrackCrossRef
+import com.example.data.local.db.RecentItemEntity
 import com.example.data.local.db.SearchHistoryEntity
 import com.example.data.local.media.MediaStoreAudioScanner
 import com.example.domain.model.DownloadMatchInfo
+import com.example.domain.model.OnlineAlbum
 import com.example.domain.model.PlaylistSummary
+import com.example.domain.model.RecentItemType
+import com.example.domain.model.RecentMediaItem
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
 import com.example.domain.model.TrackValidators
@@ -36,6 +40,62 @@ class LibraryRepository(
 
     suspend fun clearSearchHistory() {
         dao.clearSearchHistory()
+    }
+
+    fun observeRecentItems(limit: Int = 15): Flow<List<RecentMediaItem>> =
+        dao.observeRecentItems(limit).map { list ->
+            list.map { entity ->
+                RecentMediaItem(
+                    itemId = entity.itemId,
+                    itemType = runCatching { RecentItemType.valueOf(entity.itemType) }
+                        .getOrDefault(RecentItemType.TRACK),
+                    title = entity.title,
+                    artist = entity.artist,
+                    album = entity.album,
+                    artworkUrl = entity.artworkUrl,
+                    durationMs = entity.durationMs,
+                    contentUri = entity.contentUri,
+                    sourceType = runCatching { TrackSourceType.valueOf(entity.sourceType) }
+                        .getOrDefault(TrackSourceType.ONLINE),
+                    viewedAtEpochMs = entity.viewedAtEpochMs,
+                )
+            }
+        }
+
+    suspend fun recordRecentTrack(track: Track) {
+        if (track.title.isBlank()) return
+        dao.upsertRecentItem(
+            RecentItemEntity(
+                itemId = "track_${track.id}",
+                itemType = RecentItemType.TRACK.name,
+                title = track.title,
+                artist = track.artist,
+                album = TrackValidators.normalizeAlbumName(track.album),
+                artworkUrl = track.artworkUrl,
+                durationMs = track.durationMs,
+                contentUri = if (track.hasLocalUri) track.contentUri else "",
+                sourceType = track.sourceType.name,
+                viewedAtEpochMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    suspend fun recordRecentAlbum(album: OnlineAlbum) {
+        if (album.id.isBlank() || album.title.isBlank()) return
+        dao.upsertRecentItem(
+            RecentItemEntity(
+                itemId = "album_${album.id}",
+                itemType = RecentItemType.ALBUM.name,
+                title = album.title,
+                artist = album.artist,
+                album = album.title,
+                artworkUrl = album.artworkUrl,
+                durationMs = 0L,
+                contentUri = "",
+                sourceType = TrackSourceType.ONLINE.name,
+                viewedAtEpochMs = System.currentTimeMillis(),
+            ),
+        )
     }
 
     fun observeAppDownloads(): Flow<List<Track>> =

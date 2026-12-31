@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.NorthWest
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TrendingUp
@@ -45,22 +48,33 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.OnlineAlbum
+import com.example.domain.model.RecentMediaItem
 import com.example.domain.model.Track
 import com.example.domain.model.TrackValidators
 import com.example.ui.OnlineUiState
@@ -80,11 +94,16 @@ fun OnlineScreen(
     isPlaying: Boolean,
     likedTrackIds: Set<String>,
     bottomContentPadding: PaddingValues,
+    onOpenFocusedSearch: () -> Unit,
+    onCloseFocusedSearch: () -> Unit,
     onQueryChange: (String) -> Unit,
+    onFillSearchQuery: (String) -> Unit,
+    onClearSearchInput: () -> Unit,
     onSearchSubmit: (String) -> Unit,
     onClearSearch: () -> Unit,
     onRemoveHistoryItem: (String) -> Unit,
     onClearHistory: () -> Unit,
+    onOpenRecentItem: (RecentMediaItem) -> Unit,
     onRetry: () -> Unit,
     onRefreshFeed: () -> Unit,
     onPlayTrack: (Track, List<Track>) -> Unit,
@@ -105,6 +124,38 @@ fun OnlineScreen(
 ) {
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+
+    if (state.isSearchFocused) {
+        FocusedSearchScreen(
+            query = state.query,
+            searchHistory = state.searchHistory,
+            recentItems = state.recentItems,
+            suggestions = state.searchSuggestions,
+            onQueryChange = onQueryChange,
+            onFillQuery = onFillSearchQuery,
+            onClearInput = onClearSearchInput,
+            onSearchSubmit = { q ->
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                onSearchSubmit(q)
+            },
+            onRemoveHistoryItem = onRemoveHistoryItem,
+            onClearHistory = onClearHistory,
+            onOpenRecentItem = { item ->
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                onOpenRecentItem(item)
+            },
+            onBack = {
+                focusManager.clearFocus(force = true)
+                keyboardController?.hide()
+                onCloseFocusedSearch()
+            },
+            modifier = modifier,
+        )
+        return
+    }
+
     val tracks = state.displayedTracks
     val activeAlbum = state.selectedAlbum
     val isLoading = when {
@@ -113,11 +164,11 @@ fun OnlineScreen(
         else -> state.isLoadingTrending
     }
 
-    BackHandler(enabled = activeAlbum != null || state.isSelectionMode) {
-        if (state.isSelectionMode) {
-            onClearSelection()
-        } else {
-            onCloseAlbum()
+    BackHandler(enabled = activeAlbum != null || state.isSelectionMode || state.isShowingSearch) {
+        when {
+            state.isSelectionMode -> onClearSelection()
+            activeAlbum != null -> onCloseAlbum()
+            state.isShowingSearch -> onClearSearch()
         }
     }
 
@@ -156,427 +207,313 @@ fun OnlineScreen(
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 14.dp,
-                bottom = bottomContentPadding.calculateBottomPadding() + if (state.isSelectionMode) 96.dp else 20.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (activeAlbum != null) {
-                item(key = "album_detail_header") {
-                    AlbumDetailHeader(
-                        album = activeAlbum,
-                        trackCount = state.selectedAlbumTracks.size,
-                        isLoading = state.isLoadingAlbum,
-                        onBack = onCloseAlbum,
-                        onDownloadAll = onDownloadFullAlbum,
-                        onToggleSelect = onToggleSelectionMode,
-                        selectionActive = state.isSelectionMode,
-                    )
-                }
-
-                if (state.albumErrorMessage != null) {
-                    item(key = "album_error") {
-                        StatusBanner(
-                            icon = Icons.Rounded.CloudOff,
-                            title = "No se pudo cargar el álbum",
-                            message = state.albumErrorMessage,
-                            accentColor = MaterialTheme.colorScheme.error,
-                            actionLabel = stringResource(R.string.retry),
-                            onAction = { onOpenAlbum(activeAlbum) },
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 14.dp,
+                    bottom = bottomContentPadding.calculateBottomPadding() + if (state.isSelectionMode) 96.dp else 20.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (activeAlbum != null) {
+                    item(key = "album_detail_header") {
+                        AlbumDetailHeader(
+                            album = activeAlbum,
+                            trackCount = state.selectedAlbumTracks.size,
+                            isLoading = state.isLoadingAlbum,
+                            onBack = onCloseAlbum,
+                            onDownloadAll = onDownloadFullAlbum,
+                            onToggleSelect = onToggleSelectionMode,
+                            selectionActive = state.isSelectionMode,
                         )
                     }
-                }
-            } else {
-                // Clean Header: ONLY "Explorar" title (subtitle removed per spec)
-                item(key = "header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.online_title),
-                            style = MaterialTheme.typography.displaySmall,
-                            color = MaterialTheme.colorScheme.onBackground,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Surface(
-                                onClick = onToggleSelectionMode,
-                                shape = CircleShape,
-                                color = if (state.isSelectionMode) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                },
-                                modifier = Modifier.testTag("online_multiselect_btn"),
-                            ) {
-                                Box(
-                                    modifier = Modifier.size(48.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Checklist,
-                                        contentDescription = stringResource(R.string.multi_select_mode),
-                                        tint = if (state.isSelectionMode) {
-                                            MaterialTheme.colorScheme.onPrimary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        modifier = Modifier.size(22.dp),
-                                    )
-                                }
-                            }
-                            DownloadQueueBadgeButton(
-                                activeCount = activeQueueCount,
-                                onClick = {
-                                    focusManager.clearFocus(force = true)
-                                    keyboardController?.hide()
-                                    onOpenDownloadQueue()
-                                },
-                                testTag = "online_queue_btn",
+
+                    if (state.albumErrorMessage != null) {
+                        item(key = "album_error") {
+                            StatusBanner(
+                                icon = Icons.Rounded.CloudOff,
+                                title = "No se pudo cargar el álbum",
+                                message = state.albumErrorMessage,
+                                accentColor = MaterialTheme.colorScheme.error,
+                                actionLabel = stringResource(R.string.retry),
+                                onAction = { onOpenAlbum(activeAlbum) },
                             )
-                            Surface(
-                                onClick = onOpenSettings,
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                modifier = Modifier.testTag("online_settings_btn"),
-                            ) {
-                                Box(
-                                    modifier = Modifier.size(48.dp),
-                                    contentAlignment = Alignment.Center,
+                        }
+                    }
+                } else {
+                    // Clean Header: ONLY "Explorar" title + action buttons
+                    item(key = "header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.online_title),
+                                style = MaterialTheme.typography.displaySmall,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Surface(
+                                    onClick = onToggleSelectionMode,
+                                    shape = CircleShape,
+                                    color = if (state.isSelectionMode) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                    },
+                                    modifier = Modifier.testTag("online_multiselect_btn"),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Settings,
-                                        contentDescription = stringResource(R.string.cd_open_settings),
-                                        tint = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(22.dp),
-                                    )
+                                    Box(
+                                        modifier = Modifier.size(48.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Checklist,
+                                            contentDescription = stringResource(R.string.multi_select_mode),
+                                            tint = if (state.isSelectionMode) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
+                                }
+                                DownloadQueueBadgeButton(
+                                    activeCount = activeQueueCount,
+                                    onClick = {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                        onOpenDownloadQueue()
+                                    },
+                                    testTag = "online_queue_btn",
+                                )
+                                Surface(
+                                    onClick = onOpenSettings,
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                    modifier = Modifier.testTag("online_settings_btn"),
+                                ) {
+                                    Box(
+                                        modifier = Modifier.size(48.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Settings,
+                                            contentDescription = stringResource(R.string.cd_open_settings),
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                item(key = "search_bar") {
-                    OutlinedTextField(
-                        value = state.query,
-                        onValueChange = onQueryChange,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("online_search_input"),
-                        placeholder = {
-                            Text(
-                                text = stringResource(R.string.search_placeholder),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Search,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                            )
-                        },
-                        trailingIcon = {
-                            if (state.query.isNotEmpty()) {
-                                IconButton(
-                                    onClick = {
-                                        onClearSearch()
-                                        focusManager.clearFocus(force = true)
-                                        keyboardController?.hide()
-                                    },
-                                    modifier = Modifier.testTag("online_search_clear"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = stringResource(R.string.search_clear),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(24.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                            cursorColor = MaterialTheme.colorScheme.tertiary,
-                        ),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                focusManager.clearFocus(force = true)
-                                keyboardController?.hide()
-                                onSearchSubmit(state.query)
-                            },
-                        ),
-                    )
-                }
-
-                val showSuggestions = state.searchSuggestions.isNotEmpty() &&
-                    state.query.isNotBlank() &&
-                    !state.query.trim().equals(state.activeSearchQuery.trim(), ignoreCase = true)
-                if (showSuggestions) {
-                    item(key = "search_suggestions") {
+                    // Search Bar Pill -> opens full-screen YouTube Music-style focused search view
+                    item(key = "search_bar") {
                         Surface(
-                            shape = RoundedCornerShape(20.dp),
+                            onClick = onOpenFocusedSearch,
+                            shape = RoundedCornerShape(26.dp),
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                            shadowElevation = 6.dp,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag("search_suggestions_card"),
+                                .testTag("online_search_input"),
                         ) {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                state.searchSuggestions.forEachIndexed { idx, suggestion ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                focusManager.clearFocus(force = true)
-                                                keyboardController?.hide()
-                                                onSearchSubmit(suggestion)
-                                            }
-                                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                                            .testTag("search_suggestion_$idx"),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (state.isShowingSearch) {
+                                    IconButton(
+                                        onClick = onClearSearch,
+                                        modifier = Modifier.testTag("online_search_back"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = stringResource(R.string.cd_back),
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                } else {
+                                    Box(
+                                        modifier = Modifier.size(48.dp),
+                                        contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Search,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.tertiary,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = suggestion,
-                                            style = MaterialTheme.typography.bodyLarge,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                    }
-                                    if (idx < state.searchSuggestions.lastIndex) {
-                                        HorizontalDivider(
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
-                                            modifier = Modifier.padding(horizontal = 16.dp),
                                         )
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-
-                item(key = "history") {
-                    AnimatedVisibility(visible = state.searchHistory.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
                                 Text(
-                                    text = stringResource(R.string.recent_searches),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = stringResource(R.string.clear_history),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.tertiary,
+                                    text = if (state.isShowingSearch) {
+                                        state.activeSearchQuery
+                                    } else {
+                                        stringResource(R.string.search_placeholder)
+                                    },
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = if (state.isShowingSearch) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable(onClick = onClearHistory)
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                        .testTag("clear_search_history"),
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
                                 )
-                            }
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(state.searchHistory, key = { it }) { queryItem ->
-                                    Surface(
-                                        shape = RoundedCornerShape(20.dp),
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                                        modifier = Modifier.testTag("history_chip_$queryItem"),
+                                if (state.isShowingSearch) {
+                                    IconButton(
+                                        onClick = onClearSearch,
+                                        modifier = Modifier.testTag("online_search_clear"),
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .clickable {
-                                                    focusManager.clearFocus(force = true)
-                                                    keyboardController?.hide()
-                                                    onSearchSubmit(queryItem)
-                                                }
-                                                .padding(start = 12.dp, end = 4.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.History,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.tertiary,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = queryItem,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                maxLines = 1,
-                                            )
-                                            IconButton(onClick = { onRemoveHistoryItem(queryItem) }) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Close,
-                                                    contentDescription = stringResource(R.string.search_clear),
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(15.dp),
-                                                )
-                                            }
-                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = stringResource(R.string.search_clear),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                // Albums carousel when searching
-                if (state.isShowingSearch && state.searchAlbums.isNotEmpty()) {
-                    item(key = "albums_carousel") {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Album,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.tertiary,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                                Text(
-                                    text = stringResource(R.string.albums_section_title),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                )
-                            }
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                items(state.searchAlbums, key = { it.id }) { album ->
-                                    OnlineAlbumCard(
-                                        album = album,
-                                        onClick = { onOpenAlbum(album) },
+                    // Albums carousel when searching
+                    if (state.isShowingSearch && state.searchAlbums.isNotEmpty()) {
+                        item(key = "albums_carousel") {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Album,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.albums_section_title),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onBackground,
                                     )
                                 }
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    items(state.searchAlbums, key = { it.id }) { album ->
+                                        OnlineAlbumCard(
+                                            album = album,
+                                            onClick = { onOpenAlbum(album) },
+                                        )
+                                    }
+                                }
                             }
+                        }
+                    }
+
+                    item(key = "section_header") {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (state.isShowingSearch) Icons.Rounded.Search else Icons.Rounded.TrendingUp,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = when {
+                                    state.isShowingSearch -> "${stringResource(R.string.search_results_title)} · \"${state.activeSearchQuery}\""
+                                    state.hasYouTubeSession -> stringResource(R.string.personal_feed_title)
+                                    else -> stringResource(R.string.trending_title)
+                                },
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    if (state.errorMessage != null) {
+                        item(key = "error_banner") {
+                            StatusBanner(
+                                icon = Icons.Rounded.CloudOff,
+                                title = stringResource(R.string.online_error_title),
+                                message = state.errorMessage,
+                                accentColor = MaterialTheme.colorScheme.error,
+                                actionLabel = stringResource(R.string.retry),
+                                onAction = onRetry,
+                                actionTestTag = "online_retry_btn",
+                            )
                         }
                     }
                 }
 
-                item(key = "section_header") {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(top = 4.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (state.isShowingSearch) Icons.Rounded.Search else Icons.Rounded.TrendingUp,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Text(
-                            text = when {
-                                state.isShowingSearch -> "${stringResource(R.string.search_results_title)} · \"${state.activeSearchQuery}\""
-                                state.hasYouTubeSession -> stringResource(R.string.personal_feed_title)
-                                else -> stringResource(R.string.trending_title)
+                if (isLoading && tracks.isEmpty()) {
+                    item(key = "loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                } else if (!isLoading && tracks.isEmpty() && state.errorMessage == null && state.albumErrorMessage == null) {
+                    item(key = "empty") {
+                        EmptyStateView(
+                            imageRes = R.drawable.img_empty_offline,
+                            title = stringResource(R.string.online_empty_title),
+                            body = stringResource(R.string.online_empty_body),
+                            actionLabel = if (state.isShowingSearch) stringResource(R.string.trending_title) else stringResource(R.string.retry),
+                            onAction = {
+                                if (activeAlbum != null) onOpenAlbum(activeAlbum)
+                                else if (state.isShowingSearch) onClearSearch()
+                                else onRetry()
                             },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            actionTestTag = "online_empty_action_btn",
                         )
                     }
-                }
-
-                if (state.errorMessage != null) {
-                    item(key = "error_banner") {
-                        StatusBanner(
-                            icon = Icons.Rounded.CloudOff,
-                            title = stringResource(R.string.online_error_title),
-                            message = state.errorMessage,
-                            accentColor = MaterialTheme.colorScheme.error,
-                            actionLabel = stringResource(R.string.retry),
-                            onAction = onRetry,
-                            actionTestTag = "online_retry_btn",
+                } else {
+                    items(tracks, key = { it.id }) { track ->
+                        val remoteId = track.remoteTrackId ?: track.id.removePrefix("online_")
+                        val downloadStatus = state.downloadStatuses[remoteId] ?: DownloadStatus.Idle
+                        val isDownloaded = remoteId in state.downloadedRemoteIds
+                        val isLiked = TrackValidators.likedKey(track) in likedTrackIds
+                        TrackCard(
+                            track = track,
+                            isCurrent = track.id == currentTrackId,
+                            isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = isLiked,
+                            downloadStatus = downloadStatus,
+                            isAlreadyDownloaded = isDownloaded,
+                            selectionMode = state.isSelectionMode,
+                            isSelected = track.id in state.selectedTrackIds,
+                            onToggleSelect = { onToggleTrackSelected(track.id) },
+                            onToggleLike = { onToggleLike(track) },
+                            onPlay = {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                onPlayTrack(track, tracks)
+                            },
+                            onDownloadClick = if (!state.isSelectionMode) ({ onDownloadClick(track) }) else null,
+                            onMoreClick = if (!state.isSelectionMode) ({ onMoreClick(track) }) else null,
+                            testTag = "online_track_${track.id}",
                         )
                     }
                 }
             }
-
-            if (isLoading && tracks.isEmpty()) {
-                item(key = "loading") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            } else if (!isLoading && tracks.isEmpty() && state.errorMessage == null && state.albumErrorMessage == null) {
-                item(key = "empty") {
-                    EmptyStateView(
-                        imageRes = R.drawable.img_empty_offline,
-                        title = stringResource(R.string.online_empty_title),
-                        body = stringResource(R.string.online_empty_body),
-                        actionLabel = if (state.isShowingSearch) stringResource(R.string.trending_title) else stringResource(R.string.retry),
-                        onAction = {
-                            if (activeAlbum != null) onOpenAlbum(activeAlbum)
-                            else if (state.isShowingSearch) onClearSearch()
-                            else onRetry()
-                        },
-                        actionTestTag = "online_empty_action_btn",
-                    )
-                }
-            } else {
-                items(tracks, key = { it.id }) { track ->
-                    val remoteId = track.remoteTrackId ?: track.id.removePrefix("online_")
-                    val downloadStatus = state.downloadStatuses[remoteId] ?: DownloadStatus.Idle
-                    val isDownloaded = remoteId in state.downloadedRemoteIds
-                    val isLiked = TrackValidators.likedKey(track) in likedTrackIds
-                    TrackCard(
-                        track = track,
-                        isCurrent = track.id == currentTrackId,
-                        isPlaying = isPlaying && track.id == currentTrackId,
-                        isLiked = isLiked,
-                        downloadStatus = downloadStatus,
-                        isAlreadyDownloaded = isDownloaded,
-                        selectionMode = state.isSelectionMode,
-                        isSelected = track.id in state.selectedTrackIds,
-                        onToggleSelect = { onToggleTrackSelected(track.id) },
-                        onToggleLike = { onToggleLike(track) },
-                        onPlay = {
-                            focusManager.clearFocus(force = true)
-                            keyboardController?.hide()
-                            onPlayTrack(track, tracks)
-                        },
-                        onDownloadClick = if (!state.isSelectionMode) ({ onDownloadClick(track) }) else null,
-                        onMoreClick = if (!state.isSelectionMode) ({ onMoreClick(track) }) else null,
-                        testTag = "online_track_${track.id}",
-                    )
-                }
-            }
-        }
         }
 
         // Contextual Multi-Select Action Bar
@@ -621,6 +558,300 @@ fun OnlineScreen(
                             contentDescription = stringResource(R.string.cancel),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FocusedSearchScreen(
+    query: String,
+    searchHistory: List<String>,
+    recentItems: List<RecentMediaItem>,
+    suggestions: List<String>,
+    onQueryChange: (String) -> Unit,
+    onFillQuery: (String) -> Unit,
+    onClearInput: () -> Unit,
+    onSearchSubmit: (String) -> Unit,
+    onRemoveHistoryItem: (String) -> Unit,
+    onClearHistory: () -> Unit,
+    onOpenRecentItem: (RecentMediaItem) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    var textFieldValue by remember {
+        mutableStateOf(TextFieldValue(text = query, selection = TextRange(query.length)))
+    }
+
+    LaunchedEffect(query) {
+        if (textFieldValue.text != query) {
+            textFieldValue = TextFieldValue(text = query, selection = TextRange(query.length))
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+        keyboardController?.show()
+    }
+
+    BackHandler(enabled = true, onBack = onBack)
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .imePadding()
+            .testTag("focused_search_screen"),
+    ) {
+        // Focused Search Header: ← + Auto-focused TextField + X
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.testTag("focused_search_back"),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = stringResource(R.string.cd_back),
+                    tint = MaterialTheme.colorScheme.onBackground,
+                )
+            }
+
+            OutlinedTextField(
+                value = textFieldValue,
+                onValueChange = { updated ->
+                    textFieldValue = updated
+                    onQueryChange(updated.text)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .focusRequester(focusRequester)
+                    .testTag("focused_search_input"),
+                placeholder = {
+                    Text(
+                        text = stringResource(R.string.search_placeholder),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                trailingIcon = {
+                    if (textFieldValue.text.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                textFieldValue = TextFieldValue("")
+                                onClearInput()
+                                focusRequester.requestFocus()
+                            },
+                            modifier = Modifier.testTag("focused_search_clear"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.search_clear),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(24.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    cursorColor = MaterialTheme.colorScheme.tertiary,
+                ),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = { onSearchSubmit(textFieldValue.text) },
+                ),
+            )
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(vertical = 12.dp),
+        ) {
+            if (query.isBlank()) {
+                // Header: "Búsquedas recientes" + "Borrar todo"
+                if (recentItems.isNotEmpty() || searchHistory.isNotEmpty()) {
+                    item(key = "recents_header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.recent_searches),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            if (searchHistory.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(onClick = onClearHistory)
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                                        .testTag("clear_search_history"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.clear_history),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Horizontal carousel of recently played/viewed tracks & albums
+                if (recentItems.isNotEmpty()) {
+                    item(key = "recent_items_carousel") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.testTag("recent_items_carousel"),
+                        ) {
+                            items(recentItems, key = { it.itemId }) { recent ->
+                                Column(
+                                    modifier = Modifier
+                                        .width(104.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { onOpenRecentItem(recent) }
+                                        .testTag("recent_carousel_item_${recent.itemId}"),
+                                    horizontalAlignment = Alignment.Start,
+                                ) {
+                                    TrackArtwork(
+                                        artworkUrl = recent.artworkUrl,
+                                        contentDescription = recent.title,
+                                        modifier = Modifier.size(104.dp),
+                                        shape = RoundedCornerShape(14.dp),
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = recent.title,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Vertical list of recent search queries (Clock | Text | X | ↖)
+                items(searchHistory, key = { "hist_$it" }) { queryItem ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSearchSubmit(queryItem) }
+                            .padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+                            .testTag("history_row_$queryItem"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = queryItem,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { onRemoveHistoryItem(queryItem) },
+                            modifier = Modifier.testTag("delete_history_$queryItem"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.cd_delete_search_item),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                onFillQuery(queryItem)
+                                focusRequester.requestFocus()
+                            },
+                            modifier = Modifier.testTag("fill_history_$queryItem"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NorthWest,
+                                contentDescription = stringResource(R.string.cd_fill_search),
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            } else {
+                // Live suggestions with direct search on tap + ↖ arrow to fill without searching
+                itemsIndexed(suggestions, key = { idx, s -> "sug_${idx}_$s" }) { idx, suggestion ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSearchSubmit(suggestion) }
+                            .padding(start = 16.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+                            .testTag("search_suggestion_$idx"),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = suggestion,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = {
+                                onFillQuery(suggestion)
+                                focusRequester.requestFocus()
+                            },
+                            modifier = Modifier.testTag("fill_suggestion_$idx"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NorthWest,
+                                contentDescription = stringResource(R.string.cd_fill_search),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
