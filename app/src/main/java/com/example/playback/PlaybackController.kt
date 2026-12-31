@@ -35,8 +35,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -87,13 +90,22 @@ class PlaybackController(
     private var lyricsJob: Job? = null
     private var streamResolveJob: Job? = null
     private var prefetchJob: Job? = null
+    private var localCheckJob: Job? = null
     private var lastTrackKeyForExtras: String? = null
+
     private var lastPlayerErrorWasRetried = false
+    private var hasPlayedCurrentTrack = false
+    private var consecutiveFailures = 0
+    private var shuffledOrder: List<Int> = emptyList()
+    private var shuffledPosition: Int = -1
 
     private val retriedTrackIds = mutableSetOf<String>()
 
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
+
+    private val _notices = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val notices: SharedFlow<String> = _notices.asSharedFlow()
 
     private val trackRegistry = mutableMapOf<String, Track>()
 
@@ -101,14 +113,20 @@ class PlaybackController(
         override fun hasNext(): Boolean {
             val s = _state.value
             if (s.queue.isEmpty() || s.currentIndex < 0) return false
-            return s.currentIndex + 1 < s.queue.size ||
-                s.repeatMode == RepeatModeOption.ALL ||
-                (s.shuffleEnabled && s.queue.size > 1)
+            val action = PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = s.currentIndex,
+                queueSize = s.queue.size,
+                repeatMode = s.repeatMode,
+                shuffleEnabled = s.shuffleEnabled,
+                autoAdvance = false,
+                shuffleOrder = shuffledOrder,
+                shuffledPosition = shuffledPosition,
+            )
+            return action !is QueueNavAction.StopAtEnd
         }
 
         override fun hasPrevious(): Boolean {
-            val s = _state.value
-            return s.currentTrack != null
+            return _state.value.currentTrack != null
         }
 
         override fun onSkipNext(): Boolean {
@@ -126,9 +144,16 @@ class PlaybackController(
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _state.update { it.copy(isPlaying = isPlaying, errorMessage = if (isPlaying) null else it.errorMessage) }
+            _state.update {
+                it.copy(
+                    isPlaying = isPlaying,
+                    errorMessage = if (isPlaying) null else it.errorMessage,
+                )
+            }
             if (isPlaying) {
+                hasPlayedCurrentTrack = true
                 lastPlayerErrorWasRetried = false
+                consecutiveFailures = 0
                 startPositionPolling()
             } else {
                 stopPositionPolling()
@@ -138,16 +163,36 @@ class PlaybackController(
         override fun onPlaybackStateChanged(playbackState: Int) {
             val buffering = playbackState == Player.STATE_BUFFERING
             val controller = mediaController
+            val reportedDuration = controller?.duration?.takeIf { d -> d > 0L }
+                ?: _state.value.durationMs
+            val reportedPosition = controller?.currentPosition?.coerceAtLeast(0L)
+                ?: _state.value.positionMs
+
             _state.update {
                 it.copy(
-                    isBuffering = buffering || (streamResolveJob?.isActive == true),
-                    durationMs = controller?.duration?.takeIf { d -> d > 0L } ?: it.durationMs,
-                    positionMs = controller?.currentPosition?.coerceAtLeast(0L) ?: it.positionMs,
+                    isBuffering = buffering ||
+                        (streamResolveJob?.isActive == true) ||
+                        (localCheckJob?.isActive == true),
+                    durationMs = reportedDuration,
+                    positionMs = reportedPosition,
                 )
             }
-            if (playbackState == Player.STATE_ENDED && streamResolveJob?.isActive != true && !lastPlayerErrorWasRetried) {
+
+            if (playbackState == Player.STATE_ENDED &&
+                streamResolveJob?.isActive != true &&
+                localCheckJob?.isActive != true &&
+                !lastPlayerErrorWasRetried
+            ) {
+                val shouldAdvance = PlaybackQueueNavigator.shouldAutoAdvanceOnEnded(
+                    hasPlayedCurrentTrack = hasPlayedCurrentTrack,
+                    durationMs = reportedDuration,
+                    positionMs = reportedPosition,
+                )
+                if (!shouldAdvance) return
+
                 val s = _state.value
                 if (s.repeatMode == RepeatModeOption.ONE) {
+                    hasPlayedCurrentTrack = false
                     controller?.seekTo(0L)
                     controller?.play()
                     _state.update { it.copy(positionMs = 0L) }
@@ -182,18 +227,18 @@ class PlaybackController(
                     queue = currentQueue.ifEmpty { listOf(current) },
                     skipPrimaryResolver = true,
                     isRetry = true,
+                    keepShuffleOrder = true,
                 )
                 return
             }
 
             lastPlayerErrorWasRetried = false
-            _state.update {
-                it.copy(
-                    isPlaying = false,
-                    isBuffering = false,
-                    errorMessage = "No se pudo reproducir esta pista: ${error.localizedMessage ?: "error de audio"}",
-                )
+            val fallbackMessage = if (current?.hasLocalUri == true) {
+                "El archivo \"${current.title}\" ya no existe o no se puede leer."
+            } else {
+                "No se pudo reproducir \"${current?.title.orEmpty()}\": ${error.localizedMessage ?: "error de audio"}"
             }
+            handlePlaybackFailure(failedTrack = current, errorMessage = fallbackMessage)
         }
     }
 
@@ -229,8 +274,6 @@ class PlaybackController(
         scope.launch {
             val prefs = preferencesRepository.preferencesFlow.first()
             applyRepeatModeToPlayer(controller, prefs.repeatMode)
-            // Queue shuffle & REPEAT_MODE_ALL are driven by PlaybackQueueNavigator
-            // so online and offline queues behave identically.
             controller.shuffleModeEnabled = false
             _state.update {
                 it.copy(
@@ -249,12 +292,28 @@ class PlaybackController(
         }
     }
 
+    /**
+     * Starts playback from any list, placing [track] at index 0 followed by the remaining tracks.
+     */
     fun playTrack(track: Track, queue: List<Track> = listOf(track)) {
+        val reorderedQueue = PlaybackQueueNavigator.buildQueueStartingWith(track, queue)
+        consecutiveFailures = 0
+        if (_state.value.shuffleEnabled) {
+            shuffledOrder = PlaybackQueueNavigator.buildShuffledOrder(
+                queueSize = reorderedQueue.size,
+                currentIndex = 0,
+            )
+            shuffledPosition = 0
+        } else {
+            shuffledOrder = emptyList()
+            shuffledPosition = -1
+        }
         playTrackInternal(
-            track = track,
-            queue = queue,
+            track = reorderedQueue.first(),
+            queue = reorderedQueue,
             skipPrimaryResolver = false,
             isRetry = false,
+            keepShuffleOrder = true,
         )
     }
 
@@ -263,6 +322,7 @@ class PlaybackController(
         queue: List<Track>,
         skipPrimaryResolver: Boolean,
         isRetry: Boolean,
+        keepShuffleOrder: Boolean,
     ) {
         val effectiveQueue = if (queue.isEmpty()) listOf(track) else queue
         val startIndex = effectiveQueue.indexOfFirst { it.id == track.id }
@@ -273,13 +333,66 @@ class PlaybackController(
             retriedTrackIds.clear()
             lastPlayerErrorWasRetried = false
         }
+        hasPlayedCurrentTrack = false
+
+        if (!keepShuffleOrder && _state.value.shuffleEnabled) {
+            syncShufflePointerToIndex(effectiveQueue.size, startIndex)
+        }
 
         val target = effectiveQueue[startIndex]
-        val needsRemoteResolve = target.sourceType == TrackSourceType.ONLINE &&
-            (target.contentUri.isBlank() || skipPrimaryResolver)
 
+        // Local / downloaded tracks MUST bypass YouTubeMusicSourceRepository and be verified first
+        if (target.hasLocalUri || target.sourceType != TrackSourceType.ONLINE) {
+            streamResolveJob?.cancel()
+            localCheckJob?.cancel()
+            prefetchJob?.cancel()
+
+            if (target.contentUri.isBlank()) {
+                handlePlaybackFailure(
+                    failedTrack = target,
+                    errorMessage = "El archivo \"${target.title}\" ya no existe o no tiene una ruta válida.",
+                )
+                return
+            }
+
+            _state.update {
+                it.copy(
+                    currentTrack = target,
+                    queue = effectiveQueue,
+                    currentIndex = startIndex,
+                    durationMs = target.durationMs,
+                    positionMs = 0L,
+                    isBuffering = true,
+                    errorMessage = null,
+                )
+            }
+            triggerTrackExtras(target)
+
+            localCheckJob = scope.launch {
+                try {
+                    val readable = withContext(Dispatchers.IO) {
+                        verifyLocalUriReadable(target.contentUri)
+                    }
+                    if (!readable) {
+                        handlePlaybackFailure(
+                            failedTrack = target,
+                            errorMessage = "El archivo \"${target.title}\" fue movido o borrado del dispositivo.",
+                        )
+                        return@launch
+                    }
+                    dispatchQueue(effectiveQueue, startIndex)
+                    prefetchNextTrack(effectiveQueue, startIndex)
+                } catch (ce: CancellationException) {
+                    throw ce
+                }
+            }
+            return
+        }
+
+        val needsRemoteResolve = target.contentUri.isBlank() || skipPrimaryResolver
         if (needsRemoteResolve) {
             streamResolveJob?.cancel()
+            localCheckJob?.cancel()
             prefetchJob?.cancel()
             _state.update {
                 it.copy(
@@ -320,11 +433,19 @@ class PlaybackController(
                         },
                         onFailure = { error ->
                             lastPlayerErrorWasRetried = false
-                            _state.update {
-                                it.copy(
-                                    isBuffering = false,
-                                    isPlaying = false,
-                                    errorMessage = error.message ?: "No se pudo obtener el audio de esta canción.",
+                            if (!isRetry && retriedTrackIds.add(target.id)) {
+                                musicSourceRepository.invalidateStreamCache(remoteId)
+                                playTrackInternal(
+                                    track = target.copy(contentUri = ""),
+                                    queue = effectiveQueue,
+                                    skipPrimaryResolver = true,
+                                    isRetry = true,
+                                    keepShuffleOrder = true,
+                                )
+                            } else {
+                                handlePlaybackFailure(
+                                    failedTrack = target,
+                                    errorMessage = error.message ?: "No se pudo obtener el audio de \"${target.title}\".",
                                 )
                             }
                         },
@@ -337,8 +458,41 @@ class PlaybackController(
         }
 
         streamResolveJob?.cancel()
+        localCheckJob?.cancel()
         dispatchQueue(effectiveQueue, startIndex)
         prefetchNextTrack(effectiveQueue, startIndex)
+    }
+
+    private fun verifyLocalUriReadable(uriString: String): Boolean {
+        return try {
+            val uri = Uri.parse(uriString)
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun handlePlaybackFailure(failedTrack: Track?, errorMessage: String) {
+        val currentQueue = _state.value.queue
+        consecutiveFailures++
+        val shouldSkip = PlaybackQueueNavigator.shouldAutoSkipAfterFailure(
+            queueSize = currentQueue.size,
+            consecutiveFailures = consecutiveFailures,
+        )
+        if (shouldSkip) {
+            val title = failedTrack?.title ?: "esta pista"
+            _notices.tryEmit("No se pudo reproducir $title, pasando a la siguiente")
+            _state.update { it.copy(isPlaying = false, isBuffering = false, errorMessage = null) }
+            skipNext(autoAdvance = false, resetFailureCounter = false)
+        } else {
+            _state.update {
+                it.copy(
+                    isPlaying = false,
+                    isBuffering = false,
+                    errorMessage = errorMessage,
+                )
+            }
+        }
     }
 
     private fun dispatchQueue(effectiveQueue: List<Track>, startIndex: Int) {
@@ -378,19 +532,11 @@ class PlaybackController(
         val active = queue.getOrNull(startIndex) ?: return
         if (active.contentUri.isBlank()) return
 
-        // Keep ExoPlayer focused on the active online track while PlaybackController owns
-        // the full queue (avoiding stale/empty URIs and single-item loop traps).
-        // For pure offline queues where every item has a local URI, pass all items so
-        // gapless transitions work seamlessly.
-        val allOfflinePlayable = queue.all {
-            it.sourceType != TrackSourceType.ONLINE && it.contentUri.isNotBlank()
-        }
-        val playerQueue = if (allOfflinePlayable) queue else listOf(active)
-        val playerStartIndex = if (allOfflinePlayable) startIndex else 0
-
+        // Keep ExoPlayer focused on the active track while PlaybackController owns
+        // the full queue, deterministic shuffleOrder, and retry/auto-skip logic.
         applyRepeatModeToPlayer(controller, _state.value.repeatMode)
         controller.shuffleModeEnabled = false
-        controller.setMediaItems(playerQueue.map { it.toMediaItem() }, playerStartIndex, 0L)
+        controller.setMediaItems(listOf(active.toMediaItem()), 0, 0L)
         controller.prepare()
         controller.play()
 
@@ -409,29 +555,34 @@ class PlaybackController(
     }
 
     fun jumpToQueueIndex(index: Int) {
+        consecutiveFailures = 0
+        jumpToQueueIndexInternal(index, keepShufflePointer = false)
+    }
+
+    private fun jumpToQueueIndexInternal(index: Int, keepShufflePointer: Boolean) {
         val queue = _state.value.queue
         val track = queue.getOrNull(index) ?: return
-        val controller = mediaController
-        val allOfflinePlayable = queue.all {
-            it.sourceType != TrackSourceType.ONLINE && it.contentUri.isNotBlank()
-        }
-        if (allOfflinePlayable && controller != null && controller.mediaItemCount == queue.size && index in 0 until controller.mediaItemCount) {
-            controller.seekToDefaultPosition(index)
-            controller.play()
-            _state.update {
-                it.copy(
-                    currentTrack = track,
-                    currentIndex = index,
-                    positionMs = 0L,
-                    durationMs = track.durationMs,
-                    errorMessage = null,
-                )
-            }
-            triggerTrackExtras(track)
-            return
+        if (!keepShufflePointer && _state.value.shuffleEnabled) {
+            syncShufflePointerToIndex(queue.size, index)
         }
         val target = if (track.sourceType == TrackSourceType.ONLINE) track.copy(contentUri = "") else track
-        playTrackInternal(target, queue, skipPrimaryResolver = false, isRetry = false)
+        playTrackInternal(
+            track = target,
+            queue = queue,
+            skipPrimaryResolver = false,
+            isRetry = false,
+            keepShuffleOrder = true,
+        )
+    }
+
+    private fun syncShufflePointerToIndex(queueSize: Int, index: Int) {
+        val existingPos = shuffledOrder.indexOf(index)
+        if (shuffledOrder.size == queueSize && existingPos >= 0) {
+            shuffledPosition = existingPos
+        } else {
+            shuffledOrder = PlaybackQueueNavigator.buildShuffledOrder(queueSize, index)
+            shuffledPosition = 0
+        }
     }
 
     fun togglePlayPause() {
@@ -451,22 +602,37 @@ class PlaybackController(
     }
 
     fun skipNext(autoAdvance: Boolean = false) {
+        skipNext(autoAdvance = autoAdvance, resetFailureCounter = !autoAdvance)
+    }
+
+    private fun skipNext(autoAdvance: Boolean, resetFailureCounter: Boolean) {
+        if (resetFailureCounter) consecutiveFailures = 0
         val s = _state.value
+        if (s.shuffleEnabled && s.queue.isNotEmpty() && shuffledOrder.size != s.queue.size) {
+            syncShufflePointerToIndex(s.queue.size, s.currentIndex.coerceAtLeast(0))
+        }
         val action = PlaybackQueueNavigator.resolveNextAction(
             currentIndex = s.currentIndex,
             queueSize = s.queue.size,
             repeatMode = s.repeatMode,
             shuffleEnabled = s.shuffleEnabled,
             autoAdvance = autoAdvance,
+            shuffleOrder = shuffledOrder,
+            shuffledPosition = shuffledPosition,
         )
         when (action) {
             QueueNavAction.RestartCurrent -> {
+                hasPlayedCurrentTrack = false
                 mediaController?.seekTo(0L)
                 mediaController?.play()
                 _state.update { it.copy(positionMs = 0L, errorMessage = null) }
             }
             is QueueNavAction.PlayIndex -> {
-                jumpToQueueIndex(action.index)
+                if (s.shuffleEnabled && shuffledOrder.size == s.queue.size) {
+                    val nextPos = shuffledOrder.indexOf(action.index)
+                    if (nextPos >= 0) shuffledPosition = nextPos
+                }
+                jumpToQueueIndexInternal(action.index, keepShufflePointer = true)
             }
             QueueNavAction.StopAtEnd -> {
                 if (autoAdvance) {
@@ -477,36 +643,55 @@ class PlaybackController(
     }
 
     fun skipPrevious() {
+        consecutiveFailures = 0
         val s = _state.value
+        if (s.shuffleEnabled && s.queue.isNotEmpty() && shuffledOrder.size != s.queue.size) {
+            syncShufflePointerToIndex(s.queue.size, s.currentIndex.coerceAtLeast(0))
+        }
         val currentPos = mediaController?.currentPosition?.coerceAtLeast(0L) ?: s.positionMs
         val action = PlaybackQueueNavigator.resolvePreviousAction(
             currentIndex = s.currentIndex,
             queueSize = s.queue.size,
             positionMs = currentPos,
             repeatMode = s.repeatMode,
+            shuffleOrder = if (s.shuffleEnabled) shuffledOrder else emptyList(),
+            shuffledPosition = if (s.shuffleEnabled) shuffledPosition else -1,
         )
         when (action) {
             QueueNavAction.RestartCurrent -> {
+                hasPlayedCurrentTrack = false
                 mediaController?.seekTo(0L)
                 _state.update { it.copy(positionMs = 0L, errorMessage = null) }
             }
             is QueueNavAction.PlayIndex -> {
-                jumpToQueueIndex(action.index)
+                if (s.shuffleEnabled && shuffledOrder.size == s.queue.size) {
+                    val prevPos = shuffledOrder.indexOf(action.index)
+                    if (prevPos >= 0) shuffledPosition = prevPos
+                }
+                jumpToQueueIndexInternal(action.index, keepShufflePointer = true)
             }
             QueueNavAction.StopAtEnd -> Unit
         }
     }
 
     fun toggleShuffle() {
-        val next = !_state.value.shuffleEnabled
+        val s = _state.value
+        val next = !s.shuffleEnabled
+        if (next) {
+            shuffledOrder = PlaybackQueueNavigator.buildShuffledOrder(
+                queueSize = s.queue.size,
+                currentIndex = s.currentIndex.coerceAtLeast(0),
+            )
+            shuffledPosition = if (shuffledOrder.isNotEmpty()) 0 else -1
+        } else {
+            shuffledOrder = emptyList()
+            shuffledPosition = -1
+        }
         mediaController?.shuffleModeEnabled = false
         _state.update { it.copy(shuffleEnabled = next) }
         scope.launch { preferencesRepository.setShuffleEnabled(next) }
-        val s = _state.value
-        if (!next && s.queue.isNotEmpty() && s.currentIndex >= 0) {
+        if (s.queue.isNotEmpty() && s.currentIndex >= 0) {
             prefetchNextTrack(s.queue, s.currentIndex)
-        } else {
-            prefetchJob?.cancel()
         }
     }
 
@@ -558,6 +743,7 @@ class PlaybackController(
         }
         stopPositionPolling()
         streamResolveJob?.cancel()
+        localCheckJob?.cancel()
         prefetchJob?.cancel()
         sleepTimerJob?.cancel()
         paletteJob?.cancel()
@@ -575,6 +761,8 @@ class PlaybackController(
             queueSize = queue.size,
             repeatMode = s.repeatMode,
             shuffleEnabled = s.shuffleEnabled,
+            shuffleOrder = shuffledOrder,
+            shuffledPosition = shuffledPosition,
         ) ?: return
         val nextTrack = queue.getOrNull(nextIndex) ?: return
         if (nextTrack.sourceType != TrackSourceType.ONLINE) return
@@ -600,15 +788,10 @@ class PlaybackController(
     private fun syncCurrentMediaItem() {
         val controller = mediaController ?: return
         val item = controller.currentMediaItem
-        val controllerIndex = controller.currentMediaItemIndex
         val existingState = _state.value
 
         val shouldRestoreQueue = existingState.queue.isEmpty() && controller.mediaItemCount > 0
-        val matchesOfflineQueue = existingState.queue.isNotEmpty() &&
-            controller.mediaItemCount == existingState.queue.size &&
-            existingState.queue.all { it.sourceType != TrackSourceType.ONLINE }
-
-        val restoredQueue = if (shouldRestoreQueue || matchesOfflineQueue) {
+        val restoredQueue = if (shouldRestoreQueue) {
             (0 until controller.mediaItemCount).mapNotNull { i ->
                 val mi = controller.getMediaItemAt(i)
                 trackRegistry[mi.mediaId] ?: mi.toFallbackTrack()
@@ -617,14 +800,14 @@ class PlaybackController(
             existingState.queue
         }
 
-        val active = if (matchesOfflineQueue || shouldRestoreQueue) {
+        val active = if (shouldRestoreQueue) {
             item?.let { trackRegistry[it.mediaId] ?: it.toFallbackTrack() }
         } else {
             existingState.currentTrack ?: item?.let { trackRegistry[it.mediaId] ?: it.toFallbackTrack() }
         }
 
-        val resolvedIndex = if (matchesOfflineQueue || shouldRestoreQueue) {
-            if (controllerIndex >= 0) controllerIndex else existingState.currentIndex
+        val resolvedIndex = if (shouldRestoreQueue) {
+            controller.currentMediaItemIndex.coerceAtLeast(0)
         } else {
             existingState.currentIndex
         }

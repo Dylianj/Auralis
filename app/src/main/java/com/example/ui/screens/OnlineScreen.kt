@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -60,6 +62,7 @@ import com.example.R
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.OnlineAlbum
 import com.example.domain.model.Track
+import com.example.domain.model.TrackValidators
 import com.example.ui.OnlineUiState
 import com.example.ui.components.AuralisPrimaryButton
 import com.example.ui.components.AuralisSecondaryButton
@@ -75,6 +78,7 @@ fun OnlineScreen(
     activeQueueCount: Int,
     currentTrackId: String?,
     isPlaying: Boolean,
+    likedTrackIds: Set<String>,
     bottomContentPadding: PaddingValues,
     onQueryChange: (String) -> Unit,
     onSearchSubmit: (String) -> Unit,
@@ -84,6 +88,7 @@ fun OnlineScreen(
     onRetry: () -> Unit,
     onRefreshFeed: () -> Unit,
     onPlayTrack: (Track, List<Track>) -> Unit,
+    onToggleLike: (Track) -> Unit,
     onDownloadClick: (Track) -> Unit,
     onMoreClick: (Track) -> Unit,
     onOpenAlbum: (OnlineAlbum) -> Unit,
@@ -99,6 +104,7 @@ fun OnlineScreen(
     modifier: Modifier = Modifier,
 ) {
     val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val tracks = state.displayedTracks
     val activeAlbum = state.selectedAlbum
     val isLoading = when {
@@ -226,7 +232,11 @@ fun OnlineScreen(
                             }
                             DownloadQueueBadgeButton(
                                 activeCount = activeQueueCount,
-                                onClick = onOpenDownloadQueue,
+                                onClick = {
+                                    focusManager.clearFocus(force = true)
+                                    keyboardController?.hide()
+                                    onOpenDownloadQueue()
+                                },
                                 testTag = "online_queue_btn",
                             )
                             Surface(
@@ -278,7 +288,8 @@ fun OnlineScreen(
                                 IconButton(
                                     onClick = {
                                         onClearSearch()
-                                        focusManager.clearFocus()
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
                                     },
                                     modifier = Modifier.testTag("online_search_clear"),
                                 ) {
@@ -304,11 +315,68 @@ fun OnlineScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
                             onSearch = {
-                                focusManager.clearFocus()
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
                                 onSearchSubmit(state.query)
                             },
                         ),
                     )
+                }
+
+                val showSuggestions = state.searchSuggestions.isNotEmpty() &&
+                    state.query.isNotBlank() &&
+                    !state.query.trim().equals(state.activeSearchQuery.trim(), ignoreCase = true)
+                if (showSuggestions) {
+                    item(key = "search_suggestions") {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("search_suggestions_card"),
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                state.searchSuggestions.forEachIndexed { idx, suggestion ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                focusManager.clearFocus(force = true)
+                                                keyboardController?.hide()
+                                                onSearchSubmit(suggestion)
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                                            .testTag("search_suggestion_$idx"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Search,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.tertiary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = suggestion,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    if (idx < state.searchSuggestions.lastIndex) {
+                                        HorizontalDivider(
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 item(key = "history") {
@@ -346,7 +414,8 @@ fun OnlineScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             modifier = Modifier
                                                 .clickable {
-                                                    focusManager.clearFocus()
+                                                    focusManager.clearFocus(force = true)
+                                                    keyboardController?.hide()
                                                     onSearchSubmit(queryItem)
                                                 }
                                                 .padding(start = 12.dp, end = 4.dp),
@@ -484,16 +553,23 @@ fun OnlineScreen(
                     val remoteId = track.remoteTrackId ?: track.id.removePrefix("online_")
                     val downloadStatus = state.downloadStatuses[remoteId] ?: DownloadStatus.Idle
                     val isDownloaded = remoteId in state.downloadedRemoteIds
+                    val isLiked = TrackValidators.likedKey(track) in likedTrackIds
                     TrackCard(
                         track = track,
                         isCurrent = track.id == currentTrackId,
                         isPlaying = isPlaying && track.id == currentTrackId,
+                        isLiked = isLiked,
                         downloadStatus = downloadStatus,
                         isAlreadyDownloaded = isDownloaded,
                         selectionMode = state.isSelectionMode,
                         isSelected = track.id in state.selectedTrackIds,
                         onToggleSelect = { onToggleTrackSelected(track.id) },
-                        onPlay = { onPlayTrack(track, tracks) },
+                        onToggleLike = { onToggleLike(track) },
+                        onPlay = {
+                            focusManager.clearFocus(force = true)
+                            keyboardController?.hide()
+                            onPlayTrack(track, tracks)
+                        },
                         onDownloadClick = if (!state.isSelectionMode) ({ onDownloadClick(track) }) else null,
                         onMoreClick = if (!state.isSelectionMode) ({ onMoreClick(track) }) else null,
                         testTag = "online_track_${track.id}",

@@ -38,6 +38,7 @@
     <string name="offline_title">Tu biblioteca</string>
     <string name="scan_library">Escanear</string>
     <string name="filter_all">Todas</string>
+    <string name="filter_liked">Me gusta</string>
     <string name="filter_downloaded">Descargadas</string>
     <string name="filter_local">Locales</string>
     <string name="filter_artists">Artistas</string>
@@ -54,6 +55,8 @@
     <string name="empty_offline_body">Agrega archivos MP3, FLAC o M4A en Music/ o descarga tu música favorita desde Auralis.</string>
     <string name="empty_playlists_title">Crea tu primera playlist</string>
     <string name="empty_playlists_body">Agrupa tus canciones descargadas y locales en colecciones a tu medida.</string>
+    <string name="empty_liked_title">Sin canciones favoritas aún</string>
+    <string name="empty_liked_body">Toca el corazón en cualquier canción o en el reproductor para guardarla aquí.</string>
     <string name="create_playlist">Nueva playlist</string>
     <string name="playlist_name_label">Nombre de la playlist</string>
     <string name="playlist_create_confirm">Crear</string>
@@ -152,4 +155,8 @@
     <string name="cd_back">Volver</string>
     <string name="cd_offline_badge">Descargada por Auralis</string>
     <string name="cd_local_badge">Archivo local del dispositivo</string>
+    <string name="cd_like_track">Agregar a Me gusta</string>
+    <string name="cd_unlike_track">Quitar de Me gusta</string>
+    <string name="like_add_label">Me gusta</string>
+    <string name="like_remove_label">Quitar Me gusta</string>
 </resources>

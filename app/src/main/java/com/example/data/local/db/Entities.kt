@@ -33,6 +33,7 @@ data class DownloadedTrackEntity(
     val fileSizeBytes: Long,
     val mimeType: String,
     val downloadedAtUtcMs: Long,
+    val mediaStoreId: Long? = null,
 )
 
 @Entity(
@@ -99,4 +100,17 @@ data class LyricsCacheEntity(
     val plainLyrics: String,
     val syncedLyrics: String?,
     val fetchedAtUtcMs: Long,
+)
+
+@Entity(tableName = "liked_tracks")
+data class LikedTrackEntity(
+    @PrimaryKey val trackId: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val artworkUrl: String?,
+    val durationMs: Long,
+    val localUri: String,
+    val isAuralisDownload: Boolean,
+    val likedAtEpochMs: Long,
 )

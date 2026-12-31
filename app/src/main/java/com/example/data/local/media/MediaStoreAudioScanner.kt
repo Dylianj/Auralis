@@ -56,6 +56,7 @@ class MediaStoreAudioScanner(private val context: Context) {
 
             val projection = arrayOf(
                 MediaStore.Audio.Media._ID,
+                MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.TITLE,
                 MediaStore.Audio.Media.ARTIST,
                 MediaStore.Audio.Media.ALBUM,
@@ -79,6 +80,7 @@ class MediaStoreAudioScanner(private val context: Context) {
                 sortOrder,
             )?.use { cursor ->
                 val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val displayNameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
                 val titleIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                 val albumIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
@@ -96,6 +98,11 @@ class MediaStoreAudioScanner(private val context: Context) {
                     if (!inMusicFolder) continue
 
                     val id = cursor.getLong(idIdx)
+                    val displayName = if (displayNameIdx >= 0) {
+                        cursor.getString(displayNameIdx)?.takeIf { it.isNotBlank() }
+                    } else {
+                        null
+                    }
                     val contentUri = ContentUris.withAppendedId(collection, id).toString()
                     val title = cursor.getString(titleIdx)?.takeIf { it.isNotBlank() } ?: "Sin título"
                     val rawArtist = cursor.getString(artistIdx).orEmpty()
@@ -131,6 +138,8 @@ class MediaStoreAudioScanner(private val context: Context) {
                         relativePath = normalizedPath,
                         fileSizeBytes = sizeBytes,
                         mimeType = mimeType,
+                        mediaStoreId = id,
+                        displayName = displayName,
                     )
                 }
             }

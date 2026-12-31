@@ -3,6 +3,9 @@ package com.example.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -38,6 +41,8 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.Pause
@@ -69,10 +74,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -92,6 +100,7 @@ import com.example.ui.components.AuralisSecondaryButton
 import com.example.ui.components.StatusBanner
 import com.example.ui.components.TrackArtwork
 import com.example.ui.components.TrackCard
+import com.example.ui.theme.AuralisLike
 import com.example.ui.theme.AuralisSuccess
 import com.example.ui.util.TimeFormat
 import com.example.ui.util.bestOnColor
@@ -99,10 +108,12 @@ import com.example.ui.util.bestOnColor
 @Composable
 fun FullPlayerScreen(
     state: PlaybackUiState,
+    isLiked: Boolean,
     downloadStatus: DownloadStatus,
     isAlreadyDownloaded: Boolean,
     onDismiss: () -> Unit,
     onTogglePlayPause: () -> Unit,
+    onToggleLike: (Track) -> Unit,
     onSeekTo: (Long) -> Unit,
     onSkipNext: () -> Unit,
     onSkipPrevious: () -> Unit,
@@ -116,11 +127,18 @@ fun FullPlayerScreen(
     modifier: Modifier = Modifier,
 ) {
     val track = state.currentTrack ?: return
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var showLyrics by remember(track.id) { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
     var isDraggingSlider by remember { mutableStateOf(false) }
     var dragPositionMs by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(Unit) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
 
     BackHandler(onBack = onDismiss)
 
@@ -330,8 +348,31 @@ fun FullPlayerScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                val heartScale by animateFloatAsState(
+                    targetValue = if (isLiked) 1.15f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    label = "player_heart_scale",
+                )
+                IconButton(
+                    onClick = { onToggleLike(track) },
+                    modifier = Modifier.testTag("player_like_btn"),
+                ) {
+                    Icon(
+                        imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        contentDescription = stringResource(
+                            if (isLiked) R.string.cd_unlike_track else R.string.cd_like_track,
+                        ),
+                        tint = if (isLiked) AuralisLike else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .scale(heartScale),
+                    )
+                }
                 if (track.sourceType == TrackSourceType.ONLINE) {
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(4.dp))
                     when (downloadStatus) {
                         is DownloadStatus.Running -> {
                             CircularProgressIndicator(
@@ -532,7 +573,11 @@ fun FullPlayerScreen(
                 AuralisSecondaryButton(
                     text = stringResource(R.string.player_queue),
                     icon = Icons.AutoMirrored.Rounded.PlaylistPlay,
-                    onClick = { showQueueSheet = true },
+                    onClick = {
+                        focusManager.clearFocus(force = true)
+                        keyboardController?.hide()
+                        showQueueSheet = true
+                    },
                     modifier = Modifier.weight(1f),
                     testTag = "player_queue_btn",
                 )
@@ -726,6 +771,20 @@ private fun UpNextSheet(
     onSelectIndex: (Int) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(Unit) {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+    LaunchedEffect(currentIndex, queue.size) {
+        if (queue.isNotEmpty() && currentIndex in queue.indices) {
+            runCatching { listState.scrollToItem(currentIndex) }
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -753,6 +812,7 @@ private fun UpNextSheet(
                 )
             } else {
                 LazyColumn(
+                    state = listState,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.height(340.dp),
                 ) {

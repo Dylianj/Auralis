@@ -57,6 +57,8 @@ import com.example.R
 import com.example.domain.model.OfflineFilter
 import com.example.domain.model.PlaylistSummary
 import com.example.domain.model.Track
+import com.example.domain.model.TrackSourceType
+import com.example.domain.model.TrackValidators
 import com.example.ui.OfflineUiState
 import com.example.ui.components.AuralisFilterChip
 import com.example.ui.components.AuralisPrimaryButton
@@ -73,6 +75,7 @@ fun OfflineScreen(
     activeQueueCount: Int,
     currentTrackId: String?,
     isPlaying: Boolean,
+    likedTrackIds: Set<String>,
     bottomContentPadding: PaddingValues,
     onRequestPermission: () -> Unit,
     onScanClick: () -> Unit,
@@ -83,6 +86,8 @@ fun OfflineScreen(
     onCreatePlaylist: (String) -> Unit,
     onDeletePlaylist: (PlaylistSummary) -> Unit,
     onPlayTrack: (Track, List<Track>) -> Unit,
+    onToggleLike: (Track) -> Unit,
+    onDownloadClick: (Track) -> Unit,
     onMoreTrackClick: (Track) -> Unit,
     onRemoveFromPlaylist: (Track) -> Unit,
     onGoToOnline: () -> Unit,
@@ -229,6 +234,14 @@ fun OfflineScreen(
                 }
                 item {
                     AuralisFilterChip(
+                        label = stringResource(R.string.filter_liked),
+                        selected = state.filter == OfflineFilter.LIKED,
+                        onClick = { onFilterChange(OfflineFilter.LIKED) },
+                        testTag = "filter_liked",
+                    )
+                }
+                item {
+                    AuralisFilterChip(
                         label = stringResource(R.string.filter_downloaded),
                         selected = state.filter == OfflineFilter.DOWNLOADED,
                         onClick = { onFilterChange(OfflineFilter.DOWNLOADED) },
@@ -290,8 +303,40 @@ fun OfflineScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = TrackValidators.likedKey(track) in likedTrackIds,
+                            onToggleLike = { onToggleLike(track) },
                             onPlay = { onPlayTrack(track, list) },
                             onMoreClick = { onMoreTrackClick(track) },
+                        )
+                    }
+                }
+            }
+
+            OfflineFilter.LIKED -> {
+                val list = state.likedTracks
+                if (list.isEmpty()) {
+                    item(key = "empty_liked") {
+                        EmptyStateView(
+                            imageRes = R.drawable.img_empty_downloads,
+                            title = stringResource(R.string.empty_liked_title),
+                            body = stringResource(R.string.empty_liked_body),
+                            actionLabel = stringResource(R.string.nav_online),
+                            onAction = onGoToOnline,
+                            actionTestTag = "liked_go_online_btn",
+                        )
+                    }
+                } else {
+                    items(list, key = { "liked_${it.id}_${it.contentUri}" }) { track ->
+                        TrackCard(
+                            track = track,
+                            isCurrent = track.id == currentTrackId,
+                            isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = true,
+                            onToggleLike = { onToggleLike(track) },
+                            onDownloadClick = if (track.sourceType == TrackSourceType.ONLINE) ({ onDownloadClick(track) }) else null,
+                            onPlay = { onPlayTrack(track, list) },
+                            onMoreClick = { onMoreTrackClick(track) },
+                            testTag = "liked_track_${track.id}",
                         )
                     }
                 }
@@ -316,6 +361,8 @@ fun OfflineScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = TrackValidators.likedKey(track) in likedTrackIds,
+                            onToggleLike = { onToggleLike(track) },
                             onPlay = { onPlayTrack(track, list) },
                             onMoreClick = { onMoreTrackClick(track) },
                         )
@@ -341,6 +388,8 @@ fun OfflineScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = TrackValidators.likedKey(track) in likedTrackIds,
+                            onToggleLike = { onToggleLike(track) },
                             onPlay = { onPlayTrack(track, list) },
                             onMoreClick = { onMoreTrackClick(track) },
                         )
@@ -364,6 +413,8 @@ fun OfflineScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = TrackValidators.likedKey(track) in likedTrackIds,
+                            onToggleLike = { onToggleLike(track) },
                             onPlay = { onPlayTrack(track, tracks) },
                             onMoreClick = { onMoreTrackClick(track) },
                         )
@@ -406,6 +457,8 @@ fun OfflineScreen(
                             track = track,
                             isCurrent = track.id == currentTrackId,
                             isPlaying = isPlaying && track.id == currentTrackId,
+                            isLiked = TrackValidators.likedKey(track) in likedTrackIds,
+                            onToggleLike = { onToggleLike(track) },
                             onPlay = { onPlayTrack(track, tracks) },
                             onMoreClick = { onMoreTrackClick(track) },
                         )
@@ -464,6 +517,8 @@ fun OfflineScreen(
                                 track = track,
                                 isCurrent = track.id == currentTrackId,
                                 isPlaying = isPlaying && track.id == currentTrackId,
+                                isLiked = TrackValidators.likedKey(track) in likedTrackIds,
+                                onToggleLike = { onToggleLike(track) },
                                 onPlay = { onPlayTrack(track, state.selectedPlaylistTracks) },
                                 onMoreClick = { onRemoveFromPlaylist(track) },
                             )

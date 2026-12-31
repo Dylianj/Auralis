@@ -13,15 +13,77 @@ sealed interface QueueNavAction {
  */
 object PlaybackQueueNavigator {
     const val PREVIOUS_RESTART_THRESHOLD_MS = 3_000L
+    const val ENDED_POSITION_TOLERANCE_MS = 2_500L
+    const val MAX_CONSECUTIVE_FAILURES = 3
+
+    /**
+     * Reorders [sourceList] so that [selected] is placed at index 0,
+     * followed by the remaining tracks in their original order.
+     */
+    fun buildQueueStartingWith(selected: Track, sourceList: List<Track>): List<Track> {
+        if (sourceList.isEmpty()) return listOf(selected)
+        val idx = sourceList.indexOfFirst { it.id == selected.id }
+        if (idx < 0) return listOf(selected) + sourceList
+        if (idx == 0) return sourceList
+        val picked = sourceList[idx]
+        val rest = sourceList.filterIndexed { i, _ -> i != idx }
+        return listOf(picked) + rest
+    }
+
+    /**
+     * Creates a deterministic shuffled order of queue indices with [currentIndex] pinned at position 0.
+     */
+    fun buildShuffledOrder(
+        queueSize: Int,
+        currentIndex: Int,
+        random: kotlin.random.Random = kotlin.random.Random.Default,
+    ): List<Int> {
+        if (queueSize <= 0) return emptyList()
+        val safeCurrent = currentIndex.coerceIn(0, queueSize - 1)
+        val remaining = (0 until queueSize).filter { it != safeCurrent }.toMutableList()
+        remaining.shuffle(random)
+        return listOf(safeCurrent) + remaining
+    }
+
+    /**
+     * Guards STATE_ENDED auto-advance so focus changes, transient errors, or background resumes
+     * cannot skip tracks prematurely.
+     */
+    fun shouldAutoAdvanceOnEnded(
+        hasPlayedCurrentTrack: Boolean,
+        durationMs: Long,
+        positionMs: Long,
+        toleranceMs: Long = ENDED_POSITION_TOLERANCE_MS,
+    ): Boolean {
+        if (!hasPlayedCurrentTrack || durationMs <= 0L) return false
+        val threshold = (durationMs - toleranceMs).coerceAtLeast(0L)
+        return positionMs >= threshold
+    }
+
+    fun shouldAutoSkipAfterFailure(
+        queueSize: Int,
+        consecutiveFailures: Int,
+    ): Boolean {
+        return queueSize > 1 && consecutiveFailures < MAX_CONSECUTIVE_FAILURES
+    }
 
     fun resolvePreviousAction(
         currentIndex: Int,
         queueSize: Int,
         positionMs: Long,
         repeatMode: RepeatModeOption,
+        shuffleOrder: List<Int> = emptyList(),
+        shuffledPosition: Int = -1,
     ): QueueNavAction {
         if (queueSize <= 0 || currentIndex < 0) return QueueNavAction.RestartCurrent
         if (positionMs > PREVIOUS_RESTART_THRESHOLD_MS) return QueueNavAction.RestartCurrent
+        if (shuffleOrder.isNotEmpty() && shuffledPosition in shuffleOrder.indices) {
+            return when {
+                shuffledPosition > 0 -> QueueNavAction.PlayIndex(shuffleOrder[shuffledPosition - 1])
+                repeatMode == RepeatModeOption.ALL -> QueueNavAction.PlayIndex(shuffleOrder.last())
+                else -> QueueNavAction.RestartCurrent
+            }
+        }
         return when {
             currentIndex > 0 -> QueueNavAction.PlayIndex(currentIndex - 1)
             repeatMode == RepeatModeOption.ALL -> QueueNavAction.PlayIndex(queueSize - 1)
@@ -35,6 +97,8 @@ object PlaybackQueueNavigator {
         repeatMode: RepeatModeOption,
         shuffleEnabled: Boolean,
         autoAdvance: Boolean,
+        shuffleOrder: List<Int> = emptyList(),
+        shuffledPosition: Int = -1,
         randomIndexProvider: (bound: Int) -> Int = { bound -> kotlin.random.Random.nextInt(bound) },
     ): QueueNavAction {
         if (queueSize <= 0 || currentIndex < 0) return QueueNavAction.StopAtEnd
@@ -42,6 +106,15 @@ object PlaybackQueueNavigator {
             return QueueNavAction.RestartCurrent
         }
         if (shuffleEnabled && queueSize > 1) {
+            if (shuffleOrder.size == queueSize && shuffledPosition in shuffleOrder.indices) {
+                return when {
+                    shuffledPosition + 1 < shuffleOrder.size ->
+                        QueueNavAction.PlayIndex(shuffleOrder[shuffledPosition + 1])
+                    repeatMode == RepeatModeOption.ALL ->
+                        QueueNavAction.PlayIndex(shuffleOrder.first())
+                    else -> QueueNavAction.StopAtEnd
+                }
+            }
             var candidate = randomIndexProvider(queueSize).coerceIn(0, queueSize - 1)
             if (candidate == currentIndex) {
                 candidate = (candidate + 1) % queueSize
@@ -60,8 +133,18 @@ object PlaybackQueueNavigator {
         queueSize: Int,
         repeatMode: RepeatModeOption,
         shuffleEnabled: Boolean,
+        shuffleOrder: List<Int> = emptyList(),
+        shuffledPosition: Int = -1,
     ): Int? {
-        if (queueSize <= 1 || currentIndex < 0 || shuffleEnabled) return null
+        if (queueSize <= 1 || currentIndex < 0) return null
+        if (shuffleEnabled) {
+            if (shuffleOrder.size != queueSize || shuffledPosition !in shuffleOrder.indices) return null
+            return when {
+                shuffledPosition + 1 < shuffleOrder.size -> shuffleOrder[shuffledPosition + 1]
+                repeatMode == RepeatModeOption.ALL -> shuffleOrder.first()
+                else -> null
+            }
+        }
         return when {
             currentIndex + 1 < queueSize -> currentIndex + 1
             repeatMode == RepeatModeOption.ALL -> 0

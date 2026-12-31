@@ -8,7 +8,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 /**
- * Offline-first Room database (v2).
+ * Offline-first Room database (v3).
  * Policy: NEVER use fallbackToDestructiveMigration(). Always increment [version]
  * and provide an explicit Migration (MIGRATION_X_Y) when altering schema.
  */
@@ -20,8 +20,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PlaylistEntity::class,
         PlaylistTrackCrossRef::class,
         LyricsCacheEntity::class,
+        LikedTrackEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class AuralisDatabase : RoomDatabase() {
@@ -83,13 +84,55 @@ abstract class AuralisDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Explicit migration v2 -> v3:
+         * - Creates `liked_tracks` table for favorited songs.
+         * - Adds nullable `mediaStoreId` column to `downloaded_tracks` for strict deduplication.
+         * - Preserves all rows in `downloaded_tracks` and `download_queue`.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `liked_tracks` (
+                        `trackId` TEXT NOT NULL PRIMARY KEY,
+                        `title` TEXT NOT NULL,
+                        `artist` TEXT NOT NULL,
+                        `album` TEXT NOT NULL,
+                        `artworkUrl` TEXT,
+                        `durationMs` INTEGER NOT NULL,
+                        `localUri` TEXT NOT NULL,
+                        `isAuralisDownload` INTEGER NOT NULL,
+                        `likedAtEpochMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+
+                var hasMediaStoreIdColumn = false
+                db.query("PRAGMA table_info(`downloaded_tracks`)").use { cursor ->
+                    val nameIndex = cursor.getColumnIndex("name")
+                    while (cursor.moveToNext()) {
+                        if (nameIndex >= 0 && cursor.getString(nameIndex) == "mediaStoreId") {
+                            hasMediaStoreIdColumn = true
+                            break
+                        }
+                    }
+                }
+                if (!hasMediaStoreIdColumn) {
+                    db.execSQL(
+                        "ALTER TABLE `downloaded_tracks` ADD COLUMN `mediaStoreId` INTEGER",
+                    )
+                }
+            }
+        }
+
         fun create(context: Context): AuralisDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 AuralisDatabase::class.java,
                 DB_NAME,
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
         }
     }

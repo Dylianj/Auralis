@@ -21,6 +21,9 @@ interface MusicSourceRepository {
         onProgress: suspend (progressPercent: Int) -> Unit,
     ): Result<Track>
 
+    suspend fun getSearchSuggestions(query: String, limit: Int = 8): Result<List<String>> =
+        Result.success(emptyList())
+
     suspend fun searchAlbums(query: String, limit: Int = 15): Result<List<OnlineAlbum>> =
         Result.success(emptyList())
 

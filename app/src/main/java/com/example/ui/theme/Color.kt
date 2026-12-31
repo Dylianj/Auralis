@@ -19,6 +19,7 @@ val AuralisOutlineSubtle = Color(0xFF432163)
 val AuralisError = Color(0xFFFF6B9E)
 val AuralisOnError = Color(0xFF2A0013)
 val AuralisSuccess = Color(0xFF7AE582)
+val AuralisLike = Color(0xFFFF4D8D)
 
 // Player Bloom Fallback Colors
 val BloomFallbackPrimary = Color(0xFF5A189A)

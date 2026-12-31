@@ -27,6 +27,7 @@ import com.example.playback.PlaybackHeaderRegistry
 import com.example.playback.PlaybackUiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,6 +59,7 @@ data class OnlineUiState(
     val isSelectionMode: Boolean = false,
     val selectedTrackIds: Set<String> = emptySet(),
     val searchHistory: List<String> = emptyList(),
+    val searchSuggestions: List<String> = emptyList(),
     val isLoadingTrending: Boolean = false,
     val isRefreshingFeed: Boolean = false,
     val isSearching: Boolean = false,
@@ -82,6 +84,7 @@ data class OnlineUiState(
 data class OfflineUiState(
     val filter: OfflineFilter = OfflineFilter.ALL,
     val allTracks: List<Track> = emptyList(),
+    val likedTracks: List<Track> = emptyList(),
     val playlists: List<PlaylistSummary> = emptyList(),
     val selectedArtist: String? = null,
     val selectedAlbum: String? = null,
@@ -177,13 +180,22 @@ class AuralisViewModel(
     )
     private var playlistTracksJob: Job? = null
     private var searchJob: Job? = null
+    private var suggestionsJob: Job? = null
     private var albumJob: Job? = null
+
+    val likedTrackIds: StateFlow<Set<String>> = container.libraryRepository.observeLikedTrackIds()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptySet(),
+        )
 
     val offlineState: StateFlow<OfflineUiState> = combine(
         _offlineRaw,
         container.libraryRepository.observePlaylists(),
         container.libraryRepository.observeAppDownloads(),
-    ) { raw, playlists, dbDownloads ->
+        container.libraryRepository.observeLikedTracks(),
+    ) { raw, playlists, dbDownloads, liked ->
         val mergedTracks = if (raw.hasAudioPermission) {
             raw.allTracks
         } else {
@@ -194,6 +206,7 @@ class AuralisViewModel(
         }
         raw.copy(
             allTracks = mergedTracks,
+            likedTracks = liked,
             playlists = playlists,
             selectedPlaylist = activePlaylist,
         )
@@ -233,7 +246,16 @@ class AuralisViewModel(
         loadTrending()
         refreshAudioPermissionAndScan()
         observeCompletedDownloadsForRescan()
+        observePlaybackNotices()
         checkForUpdates(manual = false)
+    }
+
+    private fun observePlaybackNotices() {
+        viewModelScope.launch {
+            container.playbackController.notices.collect { message ->
+                _snackbar.emit(message)
+            }
+        }
     }
 
     private fun observeCompletedDownloadsForRescan() {
@@ -282,12 +304,36 @@ class AuralisViewModel(
                 activeSearchQuery = if (newQuery.isBlank()) "" else it.activeSearchQuery,
                 searchResults = if (newQuery.isBlank()) emptyList() else it.searchResults,
                 searchAlbums = if (newQuery.isBlank()) emptyList() else it.searchAlbums,
+                searchSuggestions = if (newQuery.isBlank()) emptyList() else it.searchSuggestions,
                 errorMessage = if (newQuery.isBlank()) null else it.errorMessage,
                 selectedAlbum = if (newQuery.isBlank()) null else it.selectedAlbum,
                 selectedAlbumTracks = if (newQuery.isBlank()) emptyList() else it.selectedAlbumTracks,
                 isSelectionMode = if (newQuery.isBlank()) false else it.isSelectionMode,
                 selectedTrackIds = if (newQuery.isBlank()) emptySet() else it.selectedTrackIds,
             )
+        }
+        suggestionsJob?.cancel()
+        val clean = newQuery.trim()
+        if (clean.isEmpty()) return
+        suggestionsJob = viewModelScope.launch {
+            delay(300L)
+            try {
+                val historyMatches = onlineState.value.searchHistory
+                    .filter { it.contains(clean, ignoreCase = true) && !it.equals(clean, ignoreCase = true) }
+                val remoteSuggestions = container.musicSourceRepository
+                    .getSearchSuggestions(clean, limit = 8)
+                    .getOrDefault(emptyList())
+                val merged = (remoteSuggestions + historyMatches)
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinctBy { it.lowercase() }
+                    .take(8)
+                if (_onlineRaw.value.query.trim().equals(clean, ignoreCase = true)) {
+                    _onlineRaw.update { it.copy(searchSuggestions = merged) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            }
         }
     }
 
@@ -297,12 +343,14 @@ class AuralisViewModel(
             clearSearch()
             return
         }
+        suggestionsJob?.cancel()
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
             _onlineRaw.update {
                 it.copy(
                     query = clean,
                     activeSearchQuery = clean,
+                    searchSuggestions = emptyList(),
                     selectedAlbum = null,
                     selectedAlbumTracks = emptyList(),
                     isSelectionMode = false,
@@ -343,6 +391,7 @@ class AuralisViewModel(
     }
 
     fun clearSearch() {
+        suggestionsJob?.cancel()
         searchJob?.cancel()
         albumJob?.cancel()
         _onlineRaw.update {
@@ -351,6 +400,7 @@ class AuralisViewModel(
                 activeSearchQuery = "",
                 searchResults = emptyList(),
                 searchAlbums = emptyList(),
+                searchSuggestions = emptyList(),
                 selectedAlbum = null,
                 selectedAlbumTracks = emptyList(),
                 albumErrorMessage = null,
@@ -723,6 +773,14 @@ class AuralisViewModel(
                     _snackbar.emit(it.message ?: "No se pudo eliminar el archivo")
                 },
             )
+        }
+    }
+
+    fun toggleLike(track: Track) {
+        val key = TrackValidators.likedKey(track)
+        val currentlyLiked = key in likedTrackIds.value
+        viewModelScope.launch {
+            container.libraryRepository.toggleLike(track, currentlyLiked)
         }
     }
 

@@ -105,6 +105,7 @@ enum class RepeatModeOption {
 
 enum class OfflineFilter {
     ALL,
+    LIKED,
     DOWNLOADED,
     LOCAL,
     ARTISTS,
@@ -129,12 +130,17 @@ data class Track(
     val fileSizeBytes: Long = 0L,
     val mimeType: String = "audio/mpeg",
     val playCount: Long = 0L,
+    val mediaStoreId: Long? = null,
+    val displayName: String? = null,
 ) {
     val isOffline: Boolean
         get() = sourceType == TrackSourceType.APP_DOWNLOAD || sourceType == TrackSourceType.LOCAL_EXTERNAL
 
     val isAppDownload: Boolean
         get() = sourceType == TrackSourceType.APP_DOWNLOAD
+
+    val hasLocalUri: Boolean
+        get() = isOffline && (contentUri.startsWith("content://") || contentUri.startsWith("file://"))
 }
 
 data class OnlineAlbum(
@@ -258,7 +264,38 @@ object TrackValidators {
     }
 
     fun buildTrackKey(artist: String, title: String): String {
-        return "${artist.trim().lowercase()}::${title.trim().lowercase()}"
+        return "${normalizeForMatch(artist)}::${normalizeForMatch(title)}"
+    }
+
+    fun normalizeForMatch(raw: String?): String {
+        return raw.orEmpty()
+            .trim()
+            .lowercase()
+            .replace(Regex("\\s+"), " ")
+    }
+
+    fun normalizeFileNameKey(raw: String?): String {
+        val clean = raw.orEmpty()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .trim()
+            .lowercase()
+        return clean
+    }
+
+    fun extractTrailingMediaStoreId(uriString: String?): Long? {
+        val clean = uriString?.trim().orEmpty()
+        if (!clean.startsWith("content://")) return null
+        val tail = clean.substringAfterLast('/')
+        return tail.toLongOrNull()?.takeIf { it > 0L }
+    }
+
+    fun likedKey(track: Track): String {
+        return track.remoteTrackId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: track.id.removePrefix("online_").removePrefix("dl_").takeIf {
+                track.id.startsWith("online_") || track.id.startsWith("dl_")
+            }
+            ?: track.id
     }
 
     fun isValidPlaylistName(name: String): Boolean {
@@ -297,32 +334,150 @@ object TrackValidators {
         registeredDownloads: Map<String, DownloadMatchInfo>,
         registeredByUri: Map<String, DownloadMatchInfo>,
     ): List<Track> {
-        return scannedMediaStoreTracks.map { scanned ->
-            val match = registeredByUri[scanned.contentUri]
-                ?: registeredDownloads[scanned.relativePath?.let { "$it/${scanned.title}".lowercase() } ?: ""]
-                ?: registeredDownloads[buildTrackKey(scanned.artist, scanned.title)]
+        val allRegistered = (registeredByUri.values + registeredDownloads.values)
+            .distinctBy { it.remoteTrackId ?: it.mediaStoreUri }
+        return mergeAndDeduplicateLibrary(
+            scannedMediaStoreTracks = scannedMediaStoreTracks,
+            registeredDownloads = allRegistered,
+        )
+    }
+
+    /**
+     * Strictly merges MediaStore scanned tracks with Room `downloaded_tracks`,
+     * preventing duplicate entries (one with Room artwork and one without) by matching:
+     * 1. mediaStoreId (explicit or extracted trailing numeric ID from content:// URI)
+     * 2. exact contentUri / mediaStoreUri
+     * 3. displayName / fileName (case-insensitive)
+     * 4. normalized (artist + title) trackKey
+     */
+    fun mergeAndDeduplicateLibrary(
+        scannedMediaStoreTracks: List<Track>,
+        registeredDownloads: List<DownloadMatchInfo>,
+    ): List<Track> {
+        val byMediaStoreId = mutableMapOf<Long, DownloadMatchInfo>()
+        val byUri = mutableMapOf<String, DownloadMatchInfo>()
+        val byFileName = mutableMapOf<String, DownloadMatchInfo>()
+        val byTrackKey = mutableMapOf<String, DownloadMatchInfo>()
+        val byPathTitle = mutableMapOf<String, DownloadMatchInfo>()
+
+        for (info in registeredDownloads) {
+            val id = info.mediaStoreId ?: extractTrailingMediaStoreId(info.mediaStoreUri)
+            if (id != null && id !in byMediaStoreId) byMediaStoreId[id] = info
+            if (info.mediaStoreUri.isNotBlank() && info.mediaStoreUri !in byUri) {
+                byUri[info.mediaStoreUri] = info
+            }
+            val fnKey = normalizeFileNameKey(info.fileName)
+            if (fnKey.isNotEmpty() && fnKey !in byFileName) byFileName[fnKey] = info
+            val tk = buildTrackKey(info.artist, info.title)
+            if (tk != "::" && tk !in byTrackKey) byTrackKey[tk] = info
+            if (info.relativePath.isNotBlank() && info.title.isNotBlank()) {
+                val ptKey = "${info.relativePath.trimEnd('/', '\\')}/${info.title}".lowercase()
+                if (ptKey !in byPathTitle) byPathTitle[ptKey] = info
+            }
+        }
+
+        val matchedRemoteIds = mutableSetOf<String>()
+        val merged = mutableListOf<Track>()
+
+        for (scanned in scannedMediaStoreTracks) {
+            val scannedId = scanned.mediaStoreId ?: extractTrailingMediaStoreId(scanned.contentUri)
+            val scannedFileKey = normalizeFileNameKey(scanned.displayName)
+            val scannedPathTitle = scanned.relativePath
+                ?.trimEnd('/', '\\')
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { "$it/${scanned.title}".lowercase() }
+            val scannedTrackKey = buildTrackKey(scanned.artist, scanned.title)
+
+            val match = (scannedId?.let { byMediaStoreId[it] })
+                ?: byUri[scanned.contentUri]
+                ?: scannedFileKey.takeIf { it.isNotEmpty() }?.let { byFileName[it] }
+                ?: scannedPathTitle?.let { byPathTitle[it] }
+                ?: byTrackKey[scannedTrackKey]
+
             if (match != null) {
-                scanned.copy(
+                match.remoteTrackId?.let { matchedRemoteIds += it }
+                val effectiveArtwork = match.artworkUrl?.takeIf { it.isNotBlank() } ?: scanned.artworkUrl
+                merged += scanned.copy(
                     id = match.remoteTrackId?.let { "dl_$it" } ?: scanned.id,
                     title = match.title.ifBlank { scanned.title },
                     artist = match.artist.ifBlank { scanned.artist },
                     album = normalizeAlbumName(match.album.ifBlank { scanned.album }),
-                    artworkUrl = match.artworkUrl ?: scanned.artworkUrl,
+                    artworkUrl = effectiveArtwork,
                     sourceType = TrackSourceType.APP_DOWNLOAD,
                     qualityKbps = match.qualityKbps,
                     remoteTrackId = match.remoteTrackId,
                     addedAtUtcMs = match.downloadedAtUtcMs,
+                    mediaStoreId = scannedId ?: match.mediaStoreId,
+                    displayName = scanned.displayName ?: match.fileName.takeIf { it.isNotBlank() },
                 )
             } else {
                 val inferredAppDir = scanned.relativePath
                     ?.replace('\\', '/')
                     ?.contains("Music/Auralis", ignoreCase = true) == true
-                scanned.copy(
+                merged += scanned.copy(
                     album = normalizeAlbumName(scanned.album),
                     sourceType = if (inferredAppDir) TrackSourceType.APP_DOWNLOAD else TrackSourceType.LOCAL_EXTERNAL,
+                    mediaStoreId = scannedId,
                 )
             }
-        }.sortedByDescending { it.addedAtUtcMs }
+        }
+
+        // Only add Room records that did NOT match any scanned MediaStore track
+        for (info in registeredDownloads) {
+            val remoteId = info.remoteTrackId
+            if (remoteId != null && remoteId in matchedRemoteIds) continue
+            val fallbackId = info.mediaStoreId ?: extractTrailingMediaStoreId(info.mediaStoreUri)
+            merged += Track(
+                id = remoteId?.let { "dl_$it" } ?: "dl_${info.mediaStoreUri.hashCode()}",
+                remoteTrackId = remoteId,
+                title = info.title,
+                artist = info.artist,
+                album = normalizeAlbumName(info.album),
+                durationMs = info.durationMs,
+                artworkUrl = info.artworkUrl,
+                contentUri = info.mediaStoreUri,
+                sourceType = TrackSourceType.APP_DOWNLOAD,
+                addedAtUtcMs = info.downloadedAtUtcMs,
+                qualityKbps = info.qualityKbps,
+                relativePath = info.relativePath,
+                fileSizeBytes = info.fileSizeBytes,
+                mimeType = info.mimeType,
+                mediaStoreId = fallbackId,
+                displayName = info.fileName.takeIf { it.isNotBlank() },
+            )
+        }
+
+        // Final strict deduplication preferring items with artwork & APP_DOWNLOAD badge
+        val prioritized = merged.sortedWith(
+            compareByDescending<Track> { it.sourceType == TrackSourceType.APP_DOWNLOAD }
+                .thenByDescending { !it.artworkUrl.isNullOrBlank() }
+                .thenByDescending { it.addedAtUtcMs },
+        )
+        val seenIds = mutableSetOf<Long>()
+        val seenUris = mutableSetOf<String>()
+        val seenAppTrackKeys = mutableSetOf<String>()
+        val seenFileNames = mutableSetOf<String>()
+        val deduped = mutableListOf<Track>()
+
+        for (track in prioritized) {
+            val mId = track.mediaStoreId ?: extractTrailingMediaStoreId(track.contentUri)
+            val fnKey = normalizeFileNameKey(track.displayName)
+            val tk = buildTrackKey(track.artist, track.title)
+            val isDuplicateId = mId != null && mId in seenIds
+            val isDuplicateUri = track.contentUri.isNotBlank() && track.contentUri in seenUris
+            val isDuplicateAppKey = track.sourceType == TrackSourceType.APP_DOWNLOAD && tk != "::" && tk in seenAppTrackKeys
+            val isDuplicateFileName = fnKey.isNotEmpty() && fnKey in seenFileNames
+            if (isDuplicateId || isDuplicateUri || isDuplicateAppKey || isDuplicateFileName) {
+                continue
+            }
+            if (mId != null) seenIds += mId
+            if (track.contentUri.isNotBlank()) seenUris += track.contentUri
+            if (track.sourceType == TrackSourceType.APP_DOWNLOAD && tk != "::") seenAppTrackKeys += tk
+            if (fnKey.isNotEmpty()) seenFileNames += fnKey
+            deduped += track
+        }
+
+        return deduped.sortedByDescending { it.addedAtUtcMs }
     }
 }
 
@@ -336,4 +491,9 @@ data class DownloadMatchInfo(
     val relativePath: String,
     val qualityKbps: Int,
     val downloadedAtUtcMs: Long,
+    val fileName: String = "",
+    val mediaStoreId: Long? = null,
+    val durationMs: Long = 0L,
+    val fileSizeBytes: Long = 0L,
+    val mimeType: String = "audio/mp4",
 )

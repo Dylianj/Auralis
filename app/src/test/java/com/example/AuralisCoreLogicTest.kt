@@ -513,4 +513,209 @@ class AuralisCoreLogicTest {
         assertEquals("audio/webm" to "webm", resolveAudioMimeAndExtension(null, fallbackExtension = "webm"))
         assertEquals("audio/mp4" to "m4a", resolveAudioMimeAndExtension("application/octet-stream"))
     }
+
+    @Test
+    fun `buildQueueStartingWith places selected track at index 0 keeping rest ordered`() {
+        val tracks = (1..4).map { i ->
+            Track(
+                id = "t$i",
+                title = "Song $i",
+                artist = "Artist",
+                durationMs = 180_000L,
+                contentUri = "",
+                sourceType = TrackSourceType.ONLINE,
+            )
+        }
+        val queue = PlaybackQueueNavigator.buildQueueStartingWith(tracks[2], tracks)
+        assertEquals(listOf("t3", "t1", "t2", "t4"), queue.map { it.id })
+
+        val external = Track(
+            id = "ext",
+            title = "External",
+            artist = "Artist",
+            durationMs = 100_000L,
+            contentUri = "",
+            sourceType = TrackSourceType.ONLINE,
+        )
+        val queueWithExternal = PlaybackQueueNavigator.buildQueueStartingWith(external, tracks)
+        assertEquals(listOf("ext", "t1", "t2", "t3", "t4"), queueWithExternal.map { it.id })
+    }
+
+    @Test
+    fun `deterministic shuffle pins current track at 0 and navigates back to exact previous`() {
+        val order = PlaybackQueueNavigator.buildShuffledOrder(
+            queueSize = 5,
+            currentIndex = 2,
+            random = kotlin.random.Random(seed = 42),
+        )
+        assertEquals(5, order.size)
+        assertEquals(2, order[0])
+        assertEquals((0..4).toSet(), order.toSet())
+
+        // Advance pos 0 -> 1 -> 2
+        val firstNext = PlaybackQueueNavigator.resolveNextAction(
+            currentIndex = order[0],
+            queueSize = 5,
+            repeatMode = RepeatModeOption.OFF,
+            shuffleEnabled = true,
+            autoAdvance = false,
+            shuffleOrder = order,
+            shuffledPosition = 0,
+        )
+        assertEquals(QueueNavAction.PlayIndex(order[1]), firstNext)
+
+        val secondNext = PlaybackQueueNavigator.resolveNextAction(
+            currentIndex = order[1],
+            queueSize = 5,
+            repeatMode = RepeatModeOption.OFF,
+            shuffleEnabled = true,
+            autoAdvance = false,
+            shuffleOrder = order,
+            shuffledPosition = 1,
+        )
+        assertEquals(QueueNavAction.PlayIndex(order[2]), secondNext)
+
+        // Back from pos 2 -> exact track at pos 1, then back from pos 1 -> exact track at pos 0
+        val backFromTwo = PlaybackQueueNavigator.resolvePreviousAction(
+            currentIndex = order[2],
+            queueSize = 5,
+            positionMs = 1_000L,
+            repeatMode = RepeatModeOption.OFF,
+            shuffleOrder = order,
+            shuffledPosition = 2,
+        )
+        assertEquals(QueueNavAction.PlayIndex(order[1]), backFromTwo)
+
+        val backFromOne = PlaybackQueueNavigator.resolvePreviousAction(
+            currentIndex = order[1],
+            queueSize = 5,
+            positionMs = 500L,
+            repeatMode = RepeatModeOption.OFF,
+            shuffleOrder = order,
+            shuffledPosition = 1,
+        )
+        assertEquals(QueueNavAction.PlayIndex(order[0]), backFromOne)
+
+        // Stop at end when RepeatMode.OFF, wrap when RepeatMode.ALL
+        assertEquals(
+            QueueNavAction.StopAtEnd,
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = order.last(),
+                queueSize = 5,
+                repeatMode = RepeatModeOption.OFF,
+                shuffleEnabled = true,
+                autoAdvance = true,
+                shuffleOrder = order,
+                shuffledPosition = 4,
+            ),
+        )
+        assertEquals(
+            QueueNavAction.PlayIndex(order.first()),
+            PlaybackQueueNavigator.resolveNextAction(
+                currentIndex = order.last(),
+                queueSize = 5,
+                repeatMode = RepeatModeOption.ALL,
+                shuffleEnabled = true,
+                autoAdvance = true,
+                shuffleOrder = order,
+                shuffledPosition = 4,
+            ),
+        )
+    }
+
+    @Test
+    fun `shouldAutoAdvanceOnEnded and shouldAutoSkipAfterFailure guard transitions`() {
+        assertFalse(PlaybackQueueNavigator.shouldAutoAdvanceOnEnded(hasPlayedCurrentTrack = false, durationMs = 180_000L, positionMs = 180_000L))
+        assertFalse(PlaybackQueueNavigator.shouldAutoAdvanceOnEnded(hasPlayedCurrentTrack = true, durationMs = 0L, positionMs = 0L))
+        assertFalse(PlaybackQueueNavigator.shouldAutoAdvanceOnEnded(hasPlayedCurrentTrack = true, durationMs = 180_000L, positionMs = 176_000L))
+        assertTrue(PlaybackQueueNavigator.shouldAutoAdvanceOnEnded(hasPlayedCurrentTrack = true, durationMs = 180_000L, positionMs = 177_500L))
+        assertTrue(PlaybackQueueNavigator.shouldAutoAdvanceOnEnded(hasPlayedCurrentTrack = true, durationMs = 180_000L, positionMs = 180_000L))
+
+        assertFalse(PlaybackQueueNavigator.shouldAutoSkipAfterFailure(queueSize = 1, consecutiveFailures = 0))
+        assertTrue(PlaybackQueueNavigator.shouldAutoSkipAfterFailure(queueSize = 5, consecutiveFailures = 0))
+        assertTrue(PlaybackQueueNavigator.shouldAutoSkipAfterFailure(queueSize = 5, consecutiveFailures = 2))
+        assertFalse(PlaybackQueueNavigator.shouldAutoSkipAfterFailure(queueSize = 5, consecutiveFailures = 3))
+    }
+
+    @Test
+    fun `mergeAndDeduplicateLibrary collapses duplicates by mediaStoreId uri fileName and key`() {
+        val roomArt = "https://img.example.com/highres.jpg"
+        val scannedById = Track(
+            id = "ms_77",
+            title = "Echoes",
+            artist = "Unknown Artist",
+            album = "",
+            durationMs = 200_000L,
+            artworkUrl = null,
+            contentUri = "content://media/external/audio/media/77",
+            sourceType = TrackSourceType.LOCAL_EXTERNAL,
+            relativePath = "Music/Auralis/",
+            mediaStoreId = 77L,
+            displayName = "OtherName.m4a",
+            addedAtUtcMs = 1_000L,
+        )
+        val downloadById = DownloadMatchInfo(
+            remoteTrackId = "vid_id",
+            title = "Echoes",
+            artist = "Luna",
+            album = "Night",
+            artworkUrl = roomArt,
+            mediaStoreUri = "content://media/external_primary/audio/media/77",
+            relativePath = "Music/Auralis/",
+            qualityKbps = 256,
+            downloadedAtUtcMs = 5_000L,
+            fileName = "Luna - Echoes.m4a",
+            mediaStoreId = 77L,
+        )
+        val res1 = TrackValidators.mergeAndDeduplicateLibrary(listOf(scannedById), listOf(downloadById))
+        assertEquals(1, res1.size)
+        assertEquals(TrackSourceType.APP_DOWNLOAD, res1[0].sourceType)
+        assertEquals(roomArt, res1[0].artworkUrl)
+        assertEquals("content://media/external/audio/media/77", res1[0].contentUri)
+
+        // Match by displayName when URIs differ
+        val scannedByName = scannedById.copy(
+            id = "ms_88",
+            mediaStoreId = 88L,
+            contentUri = "content://media/external/audio/media/88",
+            displayName = "sol - dawn.m4a",
+            title = "Dawn Track",
+            artist = "Someone",
+        )
+        val downloadByName = downloadById.copy(
+            remoteTrackId = "vid_name",
+            title = "Dawn",
+            artist = "Sol",
+            mediaStoreUri = "content://media/external/audio/media/999",
+            mediaStoreId = null,
+            fileName = "Sol - Dawn.m4a",
+        )
+        val res2 = TrackValidators.mergeAndDeduplicateLibrary(listOf(scannedByName), listOf(downloadByName))
+        assertEquals(1, res2.size)
+        assertEquals(TrackSourceType.APP_DOWNLOAD, res2[0].sourceType)
+        assertEquals(roomArt, res2[0].artworkUrl)
+
+        // Match by normalized (artist + title)
+        val scannedByKey = scannedById.copy(
+            id = "ms_99",
+            mediaStoreId = 99L,
+            contentUri = "content://media/external/audio/media/99",
+            displayName = "renamed_file.m4a",
+            title = "  Star   Light ",
+            artist = "NOVA ",
+        )
+        val downloadByKey = downloadById.copy(
+            remoteTrackId = "vid_key",
+            title = "Star Light",
+            artist = "Nova",
+            mediaStoreUri = "content://media/external/audio/media/1234",
+            mediaStoreId = null,
+            fileName = "different.m4a",
+        )
+        val res3 = TrackValidators.mergeAndDeduplicateLibrary(listOf(scannedByKey), listOf(downloadByKey))
+        assertEquals(1, res3.size)
+        assertEquals(TrackSourceType.APP_DOWNLOAD, res3[0].sourceType)
+        assertEquals(roomArt, res3[0].artworkUrl)
+    }
 }
+

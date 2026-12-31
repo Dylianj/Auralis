@@ -104,6 +104,9 @@ class TrackDownloadWorker(
                 result.fold(
                     onSuccess = { downloaded ->
                         val finalAlbum = TrackValidators.normalizeAlbumName(downloaded.album.ifBlank { normalizedAlbum })
+                        val realFileName = downloaded.displayName?.takeIf { it.isNotBlank() } ?: downloaded.title
+                        val resolvedMediaStoreId = downloaded.mediaStoreId
+                            ?: TrackValidators.extractTrailingMediaStoreId(downloaded.contentUri)
                         val entity = DownloadedTrackEntity(
                             remoteTrackId = item.trackId,
                             trackKey = TrackValidators.buildTrackKey(downloaded.artist, downloaded.title),
@@ -114,11 +117,12 @@ class TrackDownloadWorker(
                             artworkUrl = downloaded.artworkUrl,
                             mediaStoreUri = downloaded.contentUri,
                             relativePath = downloaded.relativePath.orEmpty(),
-                            fileName = downloaded.title,
+                            fileName = realFileName,
                             qualityKbps = downloaded.qualityKbps ?: quality.bitrateKbps,
                             fileSizeBytes = downloaded.fileSizeBytes,
                             mimeType = downloaded.mimeType,
                             downloadedAtUtcMs = downloaded.addedAtUtcMs,
+                            mediaStoreId = resolvedMediaStoreId,
                         )
                         dao.upsertDownloadedTrack(entity)
                         dao.updateQueueProgress(

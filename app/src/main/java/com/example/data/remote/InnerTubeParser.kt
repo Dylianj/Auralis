@@ -109,6 +109,39 @@ object InnerTubeParser {
         return unique.drop(shift) + unique.take(shift)
     }
 
+    fun parseSearchSuggestions(jsonString: String, limit: Int = 8): List<String> {
+        if (jsonString.isBlank()) return emptyList()
+        val root = runCatching { JSONObject(jsonString) }.getOrNull() ?: return emptyList()
+        val items = mutableListOf<JSONObject>()
+        collectRenderers(root, "searchSuggestionRenderer", items)
+        val historyItems = mutableListOf<JSONObject>()
+        collectRenderers(root, "historySuggestionRenderer", historyItems)
+
+        val results = mutableListOf<String>()
+        val seen = mutableSetOf<String>()
+
+        fun extractFrom(renderers: List<JSONObject>) {
+            for (renderer in renderers) {
+                val queryText = renderer.optJSONObject("navigationEndpoint")
+                    ?.optJSONObject("searchEndpoint")
+                    ?.optString("query")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: readRunsText(renderer.optJSONObject("suggestion")).trim().takeIf { it.isNotEmpty() }
+                    ?: continue
+                val key = queryText.lowercase()
+                if (seen.add(key)) {
+                    results += queryText
+                    if (results.size >= limit) return
+                }
+            }
+        }
+
+        extractFrom(items)
+        if (results.size < limit) extractFrom(historyItems)
+        return results
+    }
+
     fun parseSearchTracks(jsonString: String): List<Track> {
         val root = JSONObject(jsonString)
         val items = mutableListOf<JSONObject>()

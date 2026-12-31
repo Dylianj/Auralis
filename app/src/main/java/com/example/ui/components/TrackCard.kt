@@ -1,6 +1,9 @@
 package com.example.ui.components
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,6 +23,8 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
@@ -36,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -45,6 +51,7 @@ import com.example.R
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.Track
 import com.example.domain.model.TrackSourceType
+import com.example.ui.theme.AuralisLike
 import com.example.ui.theme.AuralisSuccess
 import com.example.ui.util.TimeFormat
 
@@ -55,11 +62,13 @@ fun TrackCard(
     modifier: Modifier = Modifier,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
+    isLiked: Boolean = false,
     downloadStatus: DownloadStatus = DownloadStatus.Idle,
     isAlreadyDownloaded: Boolean = track.isAppDownload,
     selectionMode: Boolean = false,
     isSelected: Boolean = false,
     onToggleSelect: (() -> Unit)? = null,
+    onToggleLike: (() -> Unit)? = null,
     onDownloadClick: (() -> Unit)? = null,
     onMoreClick: (() -> Unit)? = null,
     testTag: String? = null,
@@ -255,6 +264,32 @@ fun TrackCard(
                             }
                         }
                     }
+                }
+            }
+
+            if (onToggleLike != null && !selectionMode) {
+                val heartScale by animateFloatAsState(
+                    targetValue = if (isLiked) 1.12f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium,
+                    ),
+                    label = "track_like_scale",
+                )
+                IconButton(
+                    onClick = onToggleLike,
+                    modifier = Modifier.testTag("like_btn_${track.id}"),
+                ) {
+                    Icon(
+                        imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                        contentDescription = stringResource(
+                            if (isLiked) R.string.cd_unlike_track else R.string.cd_like_track,
+                        ),
+                        tint = if (isLiked) AuralisLike else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .scale(heartScale),
+                    )
                 }
             }
 

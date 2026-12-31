@@ -103,4 +103,17 @@ interface AuralisDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertLyrics(entity: LyricsCacheEntity)
+
+    // Liked Tracks (v3)
+    @Query("SELECT * FROM liked_tracks ORDER BY likedAtEpochMs DESC")
+    fun observeLikedTracks(): Flow<List<LikedTrackEntity>>
+
+    @Query("SELECT trackId FROM liked_tracks")
+    fun observeLikedTrackIds(): Flow<List<String>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertLikedTrack(entity: LikedTrackEntity)
+
+    @Query("DELETE FROM liked_tracks WHERE trackId = :trackId")
+    suspend fun deleteLikedTrack(trackId: String)
 }

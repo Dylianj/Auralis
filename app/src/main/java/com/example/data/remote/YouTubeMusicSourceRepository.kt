@@ -251,6 +251,30 @@ class YouTubeMusicSourceRepository(
         }
     }
 
+    override suspend fun getSearchSuggestions(query: String, limit: Int): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            val clean = query.trim()
+            if (clean.isEmpty()) return@withContext Result.success(emptyList())
+            try {
+                val cookies = preferencesRepository.getDecryptedYouTubeCookies()
+                val bodyJson = buildWebRemixBody().apply { put("input", clean) }
+                val json = executeInnerTubePost(
+                    endpoint = "music/get_search_suggestions",
+                    querySuffix = "prettyPrint=false",
+                    bodyJson = bodyJson,
+                    headers = buildWebRemixHeaders(cookies, cachedVisitorData),
+                )
+                InnerTubeParser.extractVisitorData(json)?.let { cachedVisitorData = it }
+                Result.success(InnerTubeParser.parseSearchSuggestions(json, limit = limit))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: IOException) {
+                Result.failure(e)
+            } catch (e: Exception) {
+                Result.failure(IOException("No se pudieron leer las sugerencias de búsqueda.", e))
+            }
+        }
+
     override suspend fun getAlbumTracks(albumId: String): Result<OnlineAlbumDetail> = withContext(Dispatchers.IO) {
         val cleanId = albumId.trim()
         if (cleanId.isEmpty()) {
@@ -500,6 +524,7 @@ class YouTubeMusicSourceRepository(
                 }
 
                 onProgress(100)
+                val savedMediaStoreId = TrackValidators.extractTrailingMediaStoreId(finalUriString)
                 return@withContext Result.success(
                     track.copy(
                         id = "dl_$remoteId",
@@ -512,6 +537,8 @@ class YouTubeMusicSourceRepository(
                         fileSizeBytes = bytesReadTotal,
                         mimeType = finalMime,
                         addedAtUtcMs = System.currentTimeMillis(),
+                        mediaStoreId = savedMediaStoreId,
+                        displayName = finalFileName,
                     ),
                 )
             } catch (ce: CancellationException) {

@@ -547,4 +547,169 @@ class AuralisInnerTubeAndMigrationTest {
         )
         assertEquals(listOf("v2", "v3", "v4", "v1"), allSeenRotated.map { it.remoteTrackId })
     }
+
+    @Test
+    fun `MIGRATION_2_3 creates liked_tracks adds mediaStoreId and preserves existing rows`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "migration_v2_v3_test_${System.nanoTime()}.db"
+        val factory = FrameworkSQLiteOpenHelperFactory()
+        val helper = factory.create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : SupportSQLiteOpenHelper.Callback(2) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL(
+                            """
+                            CREATE TABLE `downloaded_tracks` (
+                                `remoteTrackId` TEXT NOT NULL PRIMARY KEY,
+                                `trackKey` TEXT NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `artist` TEXT NOT NULL,
+                                `album` TEXT NOT NULL,
+                                `durationMs` INTEGER NOT NULL,
+                                `artworkUrl` TEXT,
+                                `mediaStoreUri` TEXT NOT NULL,
+                                `relativePath` TEXT NOT NULL,
+                                `fileName` TEXT NOT NULL,
+                                `qualityKbps` INTEGER NOT NULL,
+                                `fileSizeBytes` INTEGER NOT NULL,
+                                `mimeType` TEXT NOT NULL,
+                                `downloadedAtUtcMs` INTEGER NOT NULL
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            """
+                            CREATE TABLE `download_queue` (
+                                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                                `trackId` TEXT NOT NULL,
+                                `title` TEXT NOT NULL,
+                                `artist` TEXT NOT NULL,
+                                `album` TEXT NOT NULL,
+                                `artworkUrl` TEXT,
+                                `qualityKbps` INTEGER NOT NULL,
+                                `status` TEXT NOT NULL,
+                                `progress` INTEGER NOT NULL,
+                                `errorMessage` TEXT,
+                                `createdAtEpochMs` INTEGER NOT NULL,
+                                `durationMs` INTEGER NOT NULL DEFAULT 0,
+                                `streamUrl` TEXT NOT NULL DEFAULT '',
+                                `sourceProvider` TEXT NOT NULL DEFAULT 'youtube_music'
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `downloaded_tracks` VALUES (
+                                'vid1', 'luna::echo', 'Echo', 'Luna', 'Nightfall', 180000,
+                                'https://img/cover.jpg', 'content://media/1', 'Music/Auralis/',
+                                'Luna - Echo.m4a', 256, 4096000, 'audio/mp4', 1700000000000
+                            )
+                            """.trimIndent(),
+                        )
+                        db.execSQL(
+                            """
+                            INSERT INTO `download_queue` (
+                                `trackId`, `title`, `artist`, `album`, `artworkUrl`,
+                                `qualityKbps`, `status`, `progress`, `errorMessage`, `createdAtEpochMs`
+                            ) VALUES (
+                                'vid2', 'Aurora', 'Sol', 'Dawn', NULL,
+                                128, 'PENDING', 0, NULL, 1700000001000
+                            )
+                            """.trimIndent(),
+                        )
+                    }
+
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+                })
+                .build(),
+        )
+
+        val db = helper.writableDatabase
+        AuralisDatabase.MIGRATION_2_3.migrate(db)
+
+        // Verify downloaded_tracks preserved and nullable mediaStoreId added
+        db.query("SELECT title, mediaStoreId FROM downloaded_tracks WHERE remoteTrackId = 'vid1'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("Echo", cursor.getString(0))
+            assertTrue(cursor.isNull(1))
+        }
+
+        // Verify download_queue preserved
+        db.query("SELECT trackId, status FROM download_queue WHERE trackId = 'vid2'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("vid2", cursor.getString(0))
+            assertEquals("PENDING", cursor.getString(1))
+        }
+
+        // Verify liked_tracks accepts insert and query
+        db.execSQL(
+            """
+            INSERT INTO `liked_tracks` (
+                `trackId`, `title`, `artist`, `album`, `artworkUrl`,
+                `durationMs`, `localUri`, `isAuralisDownload`, `likedAtEpochMs`
+            ) VALUES (
+                'vid1', 'Echo', 'Luna', 'Nightfall', 'https://img/cover.jpg',
+                180000, 'content://media/1', 1, 1700000005000
+            )
+            """.trimIndent(),
+        )
+        db.query("SELECT trackId, isAuralisDownload, likedAtEpochMs FROM liked_tracks").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("vid1", cursor.getString(0))
+            assertEquals(1, cursor.getInt(1))
+            assertEquals(1700000005000L, cursor.getLong(2))
+        }
+
+        helper.close()
+        SQLiteDatabase.deleteDatabase(context.getDatabasePath(dbName))
+    }
+
+    @Test
+    fun `parseSearchSuggestions extracts unique suggestions and respects limit`() {
+        val json = """
+            {
+              "contents": [{
+                "searchSuggestionsSectionRenderer": {
+                  "contents": [
+                    {
+                      "searchSuggestionRenderer": {
+                        "suggestion": { "runs": [{ "text": "midnight " }, { "text": "city" }] },
+                        "navigationEndpoint": { "searchEndpoint": { "query": "midnight city" } }
+                      }
+                    },
+                    {
+                      "searchSuggestionRenderer": {
+                        "suggestion": { "runs": [{ "text": "Midnight City" }] }
+                      }
+                    },
+                    {
+                      "searchSuggestionRenderer": {
+                        "suggestion": { "runs": [{ "text": "midnight sky" }] }
+                      }
+                    },
+                    {
+                      "historySuggestionRenderer": {
+                        "suggestion": { "runs": [{ "text": "midnight memories" }] }
+                      }
+                    },
+                    {
+                      "historySuggestionRenderer": {
+                        "suggestion": { "runs": [{ "text": "midnight train" }] }
+                      }
+                    }
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+
+        val suggestions = InnerTubeParser.parseSearchSuggestions(json, limit = 3)
+        assertEquals(
+            listOf("midnight city", "midnight sky", "midnight memories"),
+            suggestions,
+        )
+        assertTrue(InnerTubeParser.parseSearchSuggestions("").isEmpty())
+    }
 }
+

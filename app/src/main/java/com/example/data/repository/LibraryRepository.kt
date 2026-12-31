@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.data.local.db.AuralisDao
 import com.example.data.local.db.DownloadedTrackEntity
+import com.example.data.local.db.LikedTrackEntity
 import com.example.data.local.db.PlaylistEntity
 import com.example.data.local.db.PlaylistTrackCrossRef
 import com.example.data.local.db.SearchHistoryEntity
@@ -42,6 +43,35 @@ class LibraryRepository(
 
     fun observeDownloadedRemoteIds(): Flow<Set<String>> =
         dao.observeDownloadedTracks().map { list -> list.map { it.remoteTrackId }.toSet() }
+
+    fun observeLikedTracks(): Flow<List<Track>> =
+        dao.observeLikedTracks().map { list -> list.map { it.toDomainTrack() } }
+
+    fun observeLikedTrackIds(): Flow<Set<String>> =
+        dao.observeLikedTrackIds().map { it.toSet() }
+
+    suspend fun toggleLike(track: Track, currentlyLiked: Boolean): Boolean {
+        val key = TrackValidators.likedKey(track)
+        if (currentlyLiked) {
+            dao.deleteLikedTrack(key)
+            return false
+        }
+        val localUri = if (track.hasLocalUri) track.contentUri else ""
+        dao.upsertLikedTrack(
+            LikedTrackEntity(
+                trackId = key,
+                title = track.title,
+                artist = track.artist,
+                album = TrackValidators.normalizeAlbumName(track.album),
+                artworkUrl = track.artworkUrl,
+                durationMs = track.durationMs,
+                localUri = localUri,
+                isAuralisDownload = track.isAppDownload,
+                likedAtEpochMs = System.currentTimeMillis(),
+            ),
+        )
+        return true
+    }
 
     fun observePlaylists(): Flow<List<PlaylistSummary>> =
         combine(
@@ -119,28 +149,15 @@ class LibraryRepository(
     suspend fun scanAndMergeLibrary(): Result<List<Track>> {
         val scannedResult = mediaStoreScanner.scanMusicDirectory()
         val registered = dao.getAllDownloadedTracks()
-
-        val byUri = registered.associate { entity ->
-            entity.mediaStoreUri to entity.toMatchInfo()
-        }
-        val byKey = mutableMapOf<String, DownloadMatchInfo>()
-        registered.forEach { entity ->
-            byKey[entity.trackKey] = entity.toMatchInfo()
-            byKey["${entity.relativePath}/${entity.title}".lowercase()] = entity.toMatchInfo()
-        }
+        val registeredInfos = registered.map { it.toMatchInfo() }
 
         return scannedResult.fold(
             onSuccess = { scanned ->
-                val merged = TrackValidators.mergeLibraryTracks(
+                val merged = TrackValidators.mergeAndDeduplicateLibrary(
                     scannedMediaStoreTracks = scanned,
-                    registeredDownloads = byKey,
-                    registeredByUri = byUri,
+                    registeredDownloads = registeredInfos,
                 )
-                val existingUris = scanned.map { it.contentUri }.toSet()
-                val unregisteredFallback = registered
-                    .filter { it.mediaStoreUri !in existingUris }
-                    .map { it.toDomainTrack() }
-                Result.success((merged + unregisteredFallback).sortedByDescending { it.addedAtUtcMs })
+                Result.success(merged)
             },
             onFailure = { error ->
                 Result.failure(error)
@@ -176,6 +193,8 @@ class LibraryRepository(
         relativePath = relativePath,
         fileSizeBytes = fileSizeBytes,
         mimeType = mimeType,
+        mediaStoreId = mediaStoreId ?: TrackValidators.extractTrailingMediaStoreId(mediaStoreUri),
+        displayName = fileName.takeIf { it.isNotBlank() },
     )
 
     private fun DownloadedTrackEntity.toMatchInfo(): DownloadMatchInfo = DownloadMatchInfo(
@@ -188,5 +207,37 @@ class LibraryRepository(
         relativePath = relativePath,
         qualityKbps = qualityKbps,
         downloadedAtUtcMs = downloadedAtUtcMs,
+        fileName = fileName,
+        mediaStoreId = mediaStoreId ?: TrackValidators.extractTrailingMediaStoreId(mediaStoreUri),
+        durationMs = durationMs,
+        fileSizeBytes = fileSizeBytes,
+        mimeType = mimeType,
     )
+
+    private fun LikedTrackEntity.toDomainTrack(): Track {
+        val isLocal = localUri.startsWith("content://") || localUri.startsWith("file://")
+        val source = when {
+            isLocal && isAuralisDownload -> TrackSourceType.APP_DOWNLOAD
+            isLocal -> TrackSourceType.LOCAL_EXTERNAL
+            else -> TrackSourceType.ONLINE
+        }
+        val id = when (source) {
+            TrackSourceType.APP_DOWNLOAD -> if (trackId.startsWith("dl_")) trackId else "dl_$trackId"
+            TrackSourceType.ONLINE -> if (trackId.startsWith("online_")) trackId else "online_$trackId"
+            TrackSourceType.LOCAL_EXTERNAL -> trackId
+        }
+        return Track(
+            id = id,
+            remoteTrackId = if (source == TrackSourceType.LOCAL_EXTERNAL) null else trackId,
+            title = title,
+            artist = artist,
+            album = TrackValidators.normalizeAlbumName(album),
+            durationMs = durationMs,
+            artworkUrl = artworkUrl,
+            contentUri = if (isLocal) localUri else "",
+            sourceType = source,
+            addedAtUtcMs = likedAtEpochMs,
+            mediaStoreId = if (isLocal) TrackValidators.extractTrailingMediaStoreId(localUri) else null,
+        )
+    }
 }

@@ -22,15 +22,16 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.TravelExplore
@@ -47,6 +48,7 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +57,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -66,6 +70,7 @@ import com.example.data.update.UpdateDialogState
 import com.example.domain.model.DownloadStatus
 import com.example.domain.model.PlaylistSummary
 import com.example.domain.model.Track
+import com.example.domain.model.TrackValidators
 import com.example.ui.components.AuralisSecondaryButton
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.QualitySelectorSheet
@@ -76,6 +81,7 @@ import com.example.ui.screens.OfflineScreen
 import com.example.ui.screens.OnlineScreen
 import com.example.ui.screens.SettingsSheet
 import com.example.ui.screens.YouTubeLoginDialog
+import com.example.ui.theme.AuralisLike
 import java.io.File
 
 @Composable
@@ -84,6 +90,7 @@ fun AuralisApp(viewModel: AuralisViewModel) {
     val onlineState by viewModel.onlineState.collectAsStateWithLifecycle()
     val offlineState by viewModel.offlineState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val likedTrackIds by viewModel.likedTrackIds.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val downloadQueue by viewModel.downloadQueue.collectAsStateWithLifecycle()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsStateWithLifecycle()
@@ -97,6 +104,8 @@ fun AuralisApp(viewModel: AuralisViewModel) {
     val activeQueueCount = downloadQueue.count { it.status.isActiveOrPending }
 
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(Unit) {
@@ -148,30 +157,39 @@ fun AuralisApp(viewModel: AuralisViewModel) {
             contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
                 if (!useRail && !isPlayerExpanded) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.navigationBars),
+                    Surface(
+                        color = MaterialTheme.colorScheme.background,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        val activeTrack = playbackState.currentTrack
-                        if (activeTrack != null) {
-                            MiniPlayerBar(
-                                track = activeTrack,
-                                isPlaying = playbackState.isPlaying,
-                                isBuffering = playbackState.isBuffering,
-                                progressFraction = playbackState.progressFraction,
-                                bloomPrimary = playbackState.bloomPrimary,
-                                bloomSecondary = playbackState.bloomSecondary,
-                                onExpand = { viewModel.setPlayerExpanded(true) },
-                                onTogglePlayPause = viewModel::togglePlayPause,
-                                onSkipNext = viewModel::skipNext,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding(),
+                        ) {
+                            val activeTrack = playbackState.currentTrack
+                            if (activeTrack != null) {
+                                MiniPlayerBar(
+                                    track = activeTrack,
+                                    isPlaying = playbackState.isPlaying,
+                                    isBuffering = playbackState.isBuffering,
+                                    progressFraction = playbackState.progressFraction,
+                                    bloomPrimary = playbackState.bloomPrimary,
+                                    bloomSecondary = playbackState.bloomSecondary,
+                                    onExpand = {
+                                        focusManager.clearFocus(force = true)
+                                        keyboardController?.hide()
+                                        viewModel.setPlayerExpanded(true)
+                                    },
+                                    onTogglePlayPause = viewModel::togglePlayPause,
+                                    onSkipNext = viewModel::skipNext,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                )
+                            }
+                            AuralisBottomNavBar(
+                                selectedTab = selectedTab,
+                                onSelectTab = viewModel::selectTab,
                             )
                         }
-                        AuralisBottomNavBar(
-                            selectedTab = selectedTab,
-                            onSelectTab = viewModel::selectTab,
-                        )
                     }
                 }
             },
@@ -189,13 +207,16 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxSize()
-                        .padding(top = innerPadding.calculateTopPadding()),
+                        .padding(
+                            top = innerPadding.calculateTopPadding(),
+                            bottom = if (useRail) 0.dp else innerPadding.calculateBottomPadding(),
+                        ),
                 ) {
                     val contentBottomPadding = PaddingValues(
                         bottom = if (useRail) {
                             if (playbackState.currentTrack != null) 96.dp else 16.dp
                         } else {
-                            innerPadding.calculateBottomPadding()
+                            0.dp
                         },
                     )
 
@@ -205,6 +226,7 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                             activeQueueCount = activeQueueCount,
                             currentTrackId = playbackState.currentTrack?.id,
                             isPlaying = playbackState.isPlaying,
+                            likedTrackIds = likedTrackIds,
                             bottomContentPadding = contentBottomPadding,
                             onQueryChange = viewModel::onSearchQueryChange,
                             onSearchSubmit = viewModel::submitSearch,
@@ -220,6 +242,7 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                             },
                             onRefreshFeed = viewModel::refreshFeed,
                             onPlayTrack = viewModel::playTrack,
+                            onToggleLike = viewModel::toggleLike,
                             onDownloadClick = viewModel::requestDownload,
                             onMoreClick = viewModel::openAddToPlaylistSheet,
                             onOpenAlbum = viewModel::openOnlineAlbum,
@@ -230,7 +253,11 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                             onSelectAll = viewModel::selectAllDisplayedTracks,
                             onClearSelection = viewModel::clearSelection,
                             onDownloadSelected = viewModel::requestDownloadSelected,
-                            onOpenDownloadQueue = { viewModel.setDownloadQueueVisible(true) },
+                            onOpenDownloadQueue = {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                viewModel.setDownloadQueueVisible(true)
+                            },
                             onOpenSettings = { viewModel.setSettingsVisible(true) },
                         )
 
@@ -239,6 +266,7 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                             activeQueueCount = activeQueueCount,
                             currentTrackId = playbackState.currentTrack?.id,
                             isPlaying = playbackState.isPlaying,
+                            likedTrackIds = likedTrackIds,
                             bottomContentPadding = contentBottomPadding,
                             onRequestPermission = {
                                 audioPermissionLauncher.launch(viewModel.requiredAudioPermission())
@@ -251,10 +279,16 @@ fun AuralisApp(viewModel: AuralisViewModel) {
                             onCreatePlaylist = viewModel::createPlaylist,
                             onDeletePlaylist = viewModel::deletePlaylist,
                             onPlayTrack = viewModel::playTrack,
+                            onToggleLike = viewModel::toggleLike,
+                            onDownloadClick = viewModel::requestDownload,
                             onMoreTrackClick = viewModel::openAddToPlaylistSheet,
                             onRemoveFromPlaylist = viewModel::removeTrackFromActivePlaylist,
                             onGoToOnline = { viewModel.selectTab(AuralisTab.ONLINE) },
-                            onOpenDownloadQueue = { viewModel.setDownloadQueueVisible(true) },
+                            onOpenDownloadQueue = {
+                                focusManager.clearFocus(force = true)
+                                keyboardController?.hide()
+                                viewModel.setDownloadQueueVisible(true)
+                            },
                             onOpenSettings = { viewModel.setSettingsVisible(true) },
                         )
                     }
@@ -287,12 +321,15 @@ fun AuralisApp(viewModel: AuralisViewModel) {
         ) {
             val active = playbackState.currentTrack
             val remoteId = active?.remoteTrackId ?: active?.id?.removePrefix("online_").orEmpty()
+            val isActiveLiked = active?.let { TrackValidators.likedKey(it) in likedTrackIds } == true
             FullPlayerScreen(
                 state = playbackState,
+                isLiked = isActiveLiked,
                 downloadStatus = onlineState.downloadStatuses[remoteId] ?: DownloadStatus.Idle,
                 isAlreadyDownloaded = remoteId in onlineState.downloadedRemoteIds,
                 onDismiss = { viewModel.setPlayerExpanded(false) },
                 onTogglePlayPause = viewModel::togglePlayPause,
+                onToggleLike = viewModel::toggleLike,
                 onSeekTo = viewModel::seekTo,
                 onSkipNext = viewModel::skipNext,
                 onSkipPrevious = viewModel::skipPrevious,
@@ -333,10 +370,16 @@ fun AuralisApp(viewModel: AuralisViewModel) {
     }
 
     trackForPlaylist?.let { track ->
+        val isTrackLiked = TrackValidators.likedKey(track) in likedTrackIds
         TrackOptionsSheet(
             track = track,
+            isLiked = isTrackLiked,
             playlists = offlineState.playlists,
             onDismiss = viewModel::dismissAddToPlaylistSheet,
+            onToggleLike = {
+                viewModel.toggleLike(track)
+                viewModel.dismissAddToPlaylistSheet()
+            },
             onAddToPlaylist = { pl -> viewModel.addTrackToPlaylist(pl, track) },
             onDeleteDownload = if (track.isAppDownload) {
                 {
@@ -390,8 +433,8 @@ private fun AuralisBottomNavBar(
     onSelectTab: (AuralisTab) -> Unit,
 ) {
     NavigationBar(
-        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        tonalElevation = 4.dp,
+        containerColor = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
         windowInsets = WindowInsets(0, 0, 0, 0),
     ) {
         NavigationBarItem(
@@ -483,8 +526,10 @@ private fun AuralisNavRail(
 @Composable
 private fun TrackOptionsSheet(
     track: Track,
+    isLiked: Boolean,
     playlists: List<PlaylistSummary>,
     onDismiss: () -> Unit,
+    onToggleLike: () -> Unit,
     onAddToPlaylist: (PlaylistSummary) -> Unit,
     onDeleteDownload: (() -> Unit)?,
 ) {
@@ -510,7 +555,26 @@ private fun TrackOptionsSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleLike)
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = null,
+                    tint = if (isLiked) AuralisLike else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = stringResource(if (isLiked) R.string.like_remove_label else R.string.like_add_label),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Spacer(Modifier.height(2.dp))
             Text(
                 text = stringResource(R.string.playlist_add_track),
                 style = MaterialTheme.typography.titleSmall,
